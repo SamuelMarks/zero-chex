@@ -6,18 +6,15 @@ import collections.abc
 import math
 import pathlib
 import warnings
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from typing import NamedTuple
 
 import pytest
 import zero_jax
 import zero_jax.numpy as jnp
 from ml_switcheroo_compiler.core.tensor import as_tensor_obj
 from ml_switcheroo_ir import DType, LogicalNode, TensorSpec
-from zero_flax.nnx.state import State
-from zero_flax.nnx.variables import Param
-from zero_grain import SharedMemoryArray, SharedMemoryArrayMetadata
 from zero_jax._types import PyTree as JaxPyTree
-from zero_optax import ScaleByAdamState
 
 from zero_chex import (
     ChexifyChecks,
@@ -60,7 +57,16 @@ from zero_chex.mocks import (
     _TaylorJetArray,
     are_asserts_enabled,
 )
-from zero_chex.types import DataclassInstanceProtocol, MappableDataclassProtocol, Numeric, PyTree, PyTreeDef, ZeroArray
+from zero_chex.types import (
+    DataclassInstanceProtocol,
+    DictKey,
+    MappableDataclassProtocol,
+    Numeric,
+    PyTree,
+    PyTreeDef,
+    VariableLeafProtocol,
+    ZeroArray,
+)
 
 
 class _ShapeOnlyHolder:
@@ -70,6 +76,123 @@ class _ShapeOnlyHolder:
     def shape(self) -> tuple[int, ...]:
         """Return a valid shape tuple."""
         return (2, 2)
+
+
+class _VariableStub:
+    """Structural stub implementing VariableLeafProtocol."""
+
+    def __init__(self, value: PyTree) -> None:
+        """Initialize variable stub with wrapped PyTree value.
+
+        Args:
+            value: Inner PyTree value.
+        """
+        self._value = value
+
+    @property
+    def value(self) -> PyTree:
+        """Return inner PyTree value."""
+        return self._value
+
+    def copy(self) -> VariableLeafProtocol:
+        """Return shallow copy of variable stub."""
+        return _VariableStub(self._value)
+
+    def replace(self, value: PyTree | None = None) -> VariableLeafProtocol:
+        """Return updated variable stub.
+
+        Args:
+            value: Optional replacement value.
+
+        Returns:
+            New _VariableStub instance.
+        """
+        return _VariableStub(self._value if value is None else value)
+
+
+class _StateMappingStub:
+    """Structural stub implementing StateMappingProtocol."""
+
+    def __init__(self, mapping: Mapping[str, PyTree] | None = None) -> None:
+        """Initialize state mapping stub.
+
+        Args:
+            mapping: Optional dictionary of child PyTree entries.
+        """
+        self._data: dict[str, PyTree] = dict(mapping) if mapping is not None else {}
+
+    def keys(self) -> Iterable[DictKey]:
+        """Return mapping keys."""
+        return tuple(self._data.keys())
+
+    def __getitem__(self, key: DictKey) -> PyTree:
+        """Retrieve child PyTree by key.
+
+        Args:
+            key: String key.
+
+        Returns:
+            Child PyTree.
+        """
+        return self._data[str(key)]
+
+    def __len__(self) -> int:
+        """Return mapping length."""
+        return len(self._data)
+
+    def __iter__(self) -> Iterator[DictKey]:
+        """Iterate over mapping keys."""
+        return iter(tuple(self._data.keys()))
+
+
+class _ArrayMetaStub:
+    """Structural stub implementing ArrayMetadataDescriptorProtocol."""
+
+    def __init__(self, shape: tuple[int, ...], dtype: str) -> None:
+        """Initialize metadata descriptor stub.
+
+        Args:
+            shape: Static shape tuple.
+            dtype: Canonical dtype string.
+        """
+        self._shape = shape
+        self._dtype = dtype
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        """Return static shape tuple."""
+        return self._shape
+
+    @property
+    def dtype(self) -> str:
+        """Return canonical dtype string."""
+        return self._dtype
+
+
+class _MetadataArrayStub:
+    """Structural stub implementing MetadataArrayProtocol."""
+
+    def __init__(self, shape: tuple[int, ...], dtype: str) -> None:
+        """Initialize metadata-backed array stub.
+
+        Args:
+            shape: Static shape tuple.
+            dtype: Canonical dtype string.
+        """
+        self._meta = _ArrayMetaStub(shape, dtype)
+
+    @property
+    def metadata(self) -> _ArrayMetaStub:
+        """Return metadata descriptor."""
+        return self._meta
+
+
+class _AdamNamedTupleStub(NamedTuple):
+    """NamedTuplePyTreeProtocol container for trace signature tests."""
+
+    step: PyTree
+    mu: PyTree
+    nu: PyTree
 
 
 def test_assert_toggles_and_max_traces() -> None:
@@ -171,20 +294,17 @@ def test_assert_toggles_and_max_traces() -> None:
         _ = kw
         return x
 
-    shm_arr = SharedMemoryArray((2,), "float32")
-    shm_meta = SharedMemoryArrayMetadata(name="s", dtype="float32", shape=(2,))
-    try:
-        assert fn_unbounded(10) == 10
-        assert fn_unbounded(Param(jnp.ones((2,)))) is not None
-        assert fn_unbounded(shm_arr) is shm_arr
-        assert fn_unbounded(shm_meta) is shm_meta
-        assert fn_unbounded(TensorSpec(shape=(2,), dtype=DType.float32)) is not None
-        assert fn_unbounded(LogicalNode(id="n1", op_type="Relu", shape_metadata=(2,))) is not None
-        assert fn_unbounded(_ShapeOnlyHolder()) is not None
-        adam_state = ScaleByAdamState(count=as_tensor_obj(1), mu=1.0, nu=1.0)
-        assert fn_unbounded({"a": State({"w": Param(1.0)}), "b": adam_state}) is not None
-    finally:
-        shm_arr.unlink_on_del()
+    shm_arr = _MetadataArrayStub((2,), "float32")
+    shm_meta = _ArrayMetaStub(shape=(2,), dtype="float32")
+    assert fn_unbounded(10) == 10
+    assert fn_unbounded(_VariableStub(jnp.ones((2,)))) is not None
+    assert fn_unbounded(shm_arr) is shm_arr
+    assert fn_unbounded(shm_meta) is shm_meta
+    assert fn_unbounded(TensorSpec(shape=(2,), dtype=DType.float32)) is not None
+    assert fn_unbounded(LogicalNode(id="n1", op_type="Relu", shape_metadata=(2,))) is not None
+    assert fn_unbounded(_ShapeOnlyHolder()) is not None
+    adam_state = _AdamNamedTupleStub(step=as_tensor_obj(1), mu=1.0, nu=1.0)
+    assert fn_unbounded({"a": _StateMappingStub({"w": _VariableStub(1.0)}), "b": adam_state}) is not None
 
     static_wrapped = MaxTracesWrapper(
         lambda x, y, *, mode="a": x,
@@ -262,7 +382,7 @@ def test_chexify_and_with_jittable_assertions() -> None:
         if flag == 5:
             return LogicalNode(id="nan_node", op_type="Constant", attributes={"value": float("nan")})
         return [
-            State({"p": Param(jnp.array([1.0]))}),
+            _StateMappingStub({"p": _VariableStub(jnp.array([1.0]))}),
             LogicalNode(id="ok", op_type="Gather", attributes={"index": 0}, shape_metadata=(2,)),
         ]
 
@@ -444,7 +564,7 @@ def test_taylor_jet_and_assert_numerical_grads() -> None:
     assert (ja**2).to_list() == [4.0, 9.0]
 
     assert _scalar_from_numeric(_TaylorJet.constant(5.0, 1)) == 5.0
-    assert _scalar_from_numeric(Param(3.5)) == 3.5
+    assert _scalar_from_numeric(_VariableStub(3.5)) == 3.5
     assert _scalar_from_numeric(3.0) == 3.0
     assert _scalar_from_numeric(2 + 0j) == 2.0
     assert _scalar_from_numeric(ZeroArray(4.0)) == 4.0
@@ -1221,24 +1341,20 @@ def test_utils_params_product_and_deprecations() -> None:
 
 
 def test_cross_ecosystem_dataclass_autodiff_and_devices(tmp_path: pathlib.Path) -> None:
-    """Test @chex.dataclass round-trip, nnx.Linear + l2_loss grads, and fake_jit/set_n_cpu_devices.
+    """Test @chex.dataclass round-trip, zero_jax affine + L2 grads, custom_jvp, fake_jit, and set_n_cpu_devices.
 
     Args:
         tmp_path: Pytest temporary directory path.
     """
-    import zero_flax.nnx as nnx
-    import zero_grain
-    import zero_optax
-    from zero_orbax.checkpoint import PyTreeCheckpointer
-
     import zero_chex.dataclass as top_dataclass_mod
     from zero_chex.trees import assert_trees_all_close
 
+    _ = tmp_path
     assert top_dataclass_mod.dataclass is dataclass
 
     @dataclass
     class _ModelParams(MappableDataclassMixin):
-        """Dataclass parameter container for JIT, grad, Adam, and Orbax round-tripping."""
+        """Dataclass parameter container for zero_jax JIT, grad, and PyTree round-tripping."""
 
         w: jnp.ndarray
         b: jnp.ndarray
@@ -1296,27 +1412,25 @@ def test_cross_ecosystem_dataclass_autodiff_and_devices(tmp_path: pathlib.Path) 
     assert isinstance(dc_grads, _ModelParams)
     assert_trees_all_close(dc_grads.w, jnp.array([2.0, 4.0]))
 
-    opt = zero_optax.adam(1e-2)
-    opt_state = opt.init(init_p)
-    updates, _ = opt.update(dc_grads, opt_state, init_p)
-    updated_p = zero_optax.apply_updates(init_p, updates)
-    assert isinstance(updated_p, _ModelParams)
-
-    assert isinstance(tmp_path, pathlib.Path)
-    ckpt_path = tmp_path / "dc_ckpt"
-    ckpter = PyTreeCheckpointer()
-    ckpter.save(ckpt_path, init_p)
-    restored_p = ckpter.restore(ckpt_path, item=init_p)
+    flat_leaves, dc_treedef = tree_flatten(init_p)
+    restored_p = tree_unflatten(dc_treedef, flat_leaves)
     assert isinstance(restored_p, _ModelParams)
     assert_trees_all_close(init_p, restored_p)
 
-    # Composed zero_flax.nnx.Linear + zero_optax.l2_loss numerical gradient verification
-    lin = nnx.Linear(2, 2, rngs=nnx.Rngs(0))
+    # Pure zero_jax affine + L2 loss numerical gradient verification
+    w_lin = jnp.array([[0.5, -0.25], [1.0, 0.75]])
+    b_lin = jnp.array([[0.1, -0.2]])
     x_in = jnp.array([[1.0, -0.5]])
     y_target = jnp.array([[0.25, 0.75]])
+    assert (
+        isinstance(w_lin, jnp.ndarray)
+        and isinstance(b_lin, jnp.ndarray)
+        and isinstance(x_in, jnp.ndarray)
+        and isinstance(y_target, jnp.ndarray)
+    )
 
     def _composed_linear_l2(inp: PyTree) -> PyTree:
-        """Evaluate composed nnx.Linear forward pass and zero_optax.l2_loss.
+        """Evaluate affine forward pass and squared L2 error via zero_jax.numpy.
 
         Args:
             inp: Input array.
@@ -1325,12 +1439,12 @@ def test_cross_ecosystem_dataclass_autodiff_and_devices(tmp_path: pathlib.Path) 
             Scalar summed L2 loss.
         """
         assert isinstance(inp, jnp.ndarray)
-        pred = lin(inp)
-        loss_tensor = zero_optax.l2_loss(pred, ZeroArray([[0.25, 0.75]]))
-        return jnp.sum(jnp.ndarray(loss_tensor))
+        pred = jnp.matmul(inp, w_lin) + b_lin
+        assert isinstance(pred, jnp.ndarray)
+        diff = pred - y_target
+        return jnp.sum(0.5 * diff * diff)
 
     assert_numerical_grads(_composed_linear_l2, (x_in,), order=1, atol=1e-2)
-    _ = y_target
 
     @zero_jax.custom_jvp
     def _custom_jvp_cube(*args: JaxPyTree, **kwargs: JaxPyTree) -> JaxPyTree:
@@ -1372,21 +1486,50 @@ def test_cross_ecosystem_dataclass_autodiff_and_devices(tmp_path: pathlib.Path) 
     _custom_jvp_cube.defjvp(_custom_jvp_cube_rule)
     assert_numerical_grads(_custom_jvp_cube, (jnp.array([1.5]),), order=1, atol=1e-2)
 
-    # Verify chex.fake_jit() and chex.set_n_cpu_devices(4) with nnx.Jit, nnx.Pmap, and ShardByJaxProcess
+    # Verify chex.fake_jit() and chex.set_n_cpu_devices(4) with zero_jax.jit and zero_jax.pmap
     set_n_cpu_devices(4)
     assert len(zero_jax.devices("cpu")) == 4
-    shard_opts = zero_grain.ShardByJaxProcess()
-    assert shard_opts.shard_count == 4
 
-    j_lin = nnx.Jit(lin)
-    traced_j_lin = assert_max_traces(j_lin, n=1)
+    @zero_jax.jit
+    def _jitted_affine(*args: JaxPyTree, **kwargs: JaxPyTree) -> JaxPyTree:
+        """Apply affine projection inside zero_jax.jit.
+
+        Args:
+            *args: Input JaxNdarray.
+            **kwargs: Unused kwargs.
+
+        Returns:
+            Projected JaxNdarray.
+        """
+        _ = kwargs
+        inp = args[0]
+        assert isinstance(inp, jnp.ndarray)
+        return jnp.matmul(inp, w_lin) + b_lin
+
+    traced_j_lin = assert_max_traces(_jitted_affine, n=1)
     _ = traced_j_lin(jnp.array([[1.0, 2.0]]))
     with fake_jit():
         _ = traced_j_lin(jnp.array([[1.0, 2.0], [3.0, 4.0]]))
 
-    p_lin = nnx.Pmap(lin)
+    @zero_jax.pmap
+    def _pmapped_scale(*args: JaxPyTree, **kwargs: JaxPyTree) -> JaxPyTree:
+        """Scale per-device slice inside zero_jax.pmap.
+
+        Args:
+            *args: Per-device JaxNdarray slice.
+            **kwargs: Unused kwargs.
+
+        Returns:
+            Scaled JaxNdarray slice.
+        """
+        _ = kwargs
+        sl = args[0]
+        assert isinstance(sl, jnp.ndarray)
+        return sl + sl
+
     batch_x = jnp.ones((4, 2))
-    p_out = p_lin(batch_x)
+    assert isinstance(batch_x, jnp.ndarray)
+    p_out = _pmapped_scale(batch_x)
     assert isinstance(p_out, jnp.ndarray) and p_out.shape == (4, 2)
     set_n_cpu_devices(1)
 
@@ -1438,11 +1581,24 @@ def test_scripts_verification_suite(tmp_path: pathlib.Path) -> None:
         ("bad_no_cover.py", '"""Doc."""\nx: int = 1  # pragma:' + " no cover\n"),
         ("bad_noqa_src.py", '"""Doc."""\nx: int = 1  # no' + "qa: E501\n"),
         ("bad_snapshots_in_src.py", '"""Doc."""\nimport ml_ecosystem_snapshots\n'),
+        ("bad_orbax.py", '"""Doc."""\nimport zero_orbax\n'),
+        ("bad_optax.py", '"""Doc."""\nimport zero_optax\n'),
+        ("bad_grain.py", '"""Doc."""\nimport zero_grain\n'),
+        ("bad_flax.py", '"""Doc."""\nimport zero_flax\n'),
+        ("bad_switcheroo.py", '"""Doc."""\nimport ml_switcheroo\n'),
     ]
     for fname, src_text in bad_files:
         fpath = tmp_path / fname
         fpath.write_text(src_text, encoding="utf-8")
         assert not check_3rdparty_deps.check_file(str(fpath), is_test_or_script=False)
+    for forbidden_test_fname in (
+        "bad_orbax.py",
+        "bad_optax.py",
+        "bad_grain.py",
+        "bad_flax.py",
+        "bad_switcheroo.py",
+    ):
+        assert not check_3rdparty_deps.check_file(str(tmp_path / forbidden_test_fname), is_test_or_script=True)
 
     # 2. check_api_parity
     assert check_api_parity.load_cached_proven_chex_names(str(tmp_path / "missing_chex_snap.json")) == set()

@@ -12,6 +12,7 @@ from ml_switcheroo_ir import LogicalNode, SymInt, SymNode, TensorSpec
 from zero_chex._algebra.witnesses import pytree_leaves_all
 from zero_chex._src.asserts_internal import extract_flat_scalars as _extract_flat_scalars
 from zero_chex.types import (
+    ArrayMetadataDescriptorProtocol,
     ArrayProtocol,
     CustomNodeType,
     DataclassInstanceProtocol,
@@ -21,27 +22,24 @@ from zero_chex.types import (
     DTypeAttrProtocol,
     LeafValue,
     MappableDataclassProtocol,
-    MaskedNode,
+    MetadataArrayProtocol,
     NamedTuplePyTreeProtocol,
-    OptStateLeafProtocol,
+    NestedToListArrayProtocol,
     PyTree,
     PyTreeDef,
-    Record,
-    SerializedArray,
     ShapeOnlyProtocol,
     ShardingAttrProtocol,
-    SharedMemoryArray,
-    SharedMemoryArrayMetadata,
     StateMappingProtocol,
     TaylorScalarProtocol,
     VariableLeafProtocol,
-    _OptStateDataclassBase,
 )
 
 CustomDataclassInstance: TypeAlias = MappableDataclassProtocol | DataclassInstanceProtocol
 CustomDataclassType: TypeAlias = type[MappableDataclassProtocol] | type[DataclassInstanceProtocol]
 FlattenFn: TypeAlias = Callable[[CustomDataclassInstance], tuple[tuple[PyTree, ...], tuple[str, ...]]]
 UnflattenFn: TypeAlias = Callable[[tuple[str, ...], Sequence[PyTree]], PyTree]
+FlattenWithAuxFn: TypeAlias = Callable[[CustomDataclassInstance], tuple[tuple[PyTree, ...], tuple[str, ...], PyTree]]
+UnflattenWithAuxFn: TypeAlias = Callable[[tuple[str, ...], PyTree, Sequence[PyTree]], PyTree]
 
 
 class TreeMapCallable(Protocol):
@@ -61,7 +59,6 @@ class TreeMapCallable(Protocol):
 
 TCls = TypeVar("TCls")
 _CUSTOM_PYTREE_NODES: dict[CustomDataclassType, tuple[FlattenFn, UnflattenFn]] = {}
-_EXTERNAL_AUX_CACHE: dict[CustomDataclassType, PyTree] = {}
 
 
 def _is_registered_custom_node_cls(cls: type) -> bool:
@@ -98,33 +95,61 @@ def register_custom_pytree_node(
 
 def _lookup_custom_pytree_node(
     cls: CustomDataclassType,
-) -> tuple[FlattenFn, UnflattenFn] | None:
+) -> tuple[FlattenWithAuxFn, UnflattenWithAuxFn] | None:
     """Look up registered custom PyTree flatten and unflatten functions by class reference.
 
-    Delegates to zero_jax.tree_util registries when a class is registered directly in zero_jax.
+    Delegates to zero_jax.tree_util registries when a class is registered directly in zero_jax,
+    threading auxiliary metadata purely through PyTreeDef.aux_data without global mutable caches.
 
     Args:
         cls: The class type to look up.
 
     Returns:
-        Tuple of (flatten_fn, unflatten_fn) if registered, or None.
+        Tuple of (flatten_with_aux_fn, unflatten_with_aux_fn) if registered, or None.
     """
     if cls in _CUSTOM_PYTREE_NODES:
-        return _CUSTOM_PYTREE_NODES[cls]
+        local_flat, local_unflat = _CUSTOM_PYTREE_NODES[cls]
+
+        def _local_flat_adapter(obj: CustomDataclassInstance) -> tuple[tuple[PyTree, ...], tuple[str, ...], PyTree]:
+            """Adapt local FlattenFn to include a None auxiliary payload.
+
+            Args:
+                obj: Custom dataclass instance to flatten.
+
+            Returns:
+                Tuple of (child_values, field_keys, None).
+            """
+            vals, keys = local_flat(obj)
+            return vals, keys, None
+
+        def _local_unflat_adapter(keys: tuple[str, ...], aux: PyTree, children: Sequence[PyTree]) -> PyTree:
+            """Adapt local UnflattenFn ignoring unused auxiliary payload.
+
+            Args:
+                keys: Child field names.
+                aux: Unused auxiliary payload.
+                children: Sequence of reconstructed child values.
+
+            Returns:
+                Reconstructed custom dataclass instance.
+            """
+            _ = aux
+            return local_unflat(keys, children)
+
+        return _local_flat_adapter, _local_unflat_adapter
     if cls in jax_tree_util._pytree_with_keys_registry:
         jax_fwk, jax_unflat = jax_tree_util._pytree_with_keys_registry[cls]
 
-        def _fwk_adapter(obj: CustomDataclassInstance) -> tuple[tuple[PyTree, ...], tuple[str, ...]]:
-            """Adapt zero_jax flatten_with_keys to zero_chex FlattenFn signature.
+        def _fwk_adapter(obj: CustomDataclassInstance) -> tuple[tuple[PyTree, ...], tuple[str, ...], PyTree]:
+            """Adapt zero_jax flatten_with_keys to pure FlattenWithAuxFn signature.
 
             Args:
                 obj: Custom node instance to flatten.
 
             Returns:
-                Tuple of (child_values, child_keys).
+                Tuple of (child_values, child_keys, aux).
             """
             keyed_children, aux = jax_fwk(obj)
-            _EXTERNAL_AUX_CACHE[cls] = aux
             vals_list: list[PyTree] = []
             keys_list: list[str] = []
             for entry in keyed_children:
@@ -132,52 +157,53 @@ def _lookup_custom_pytree_node(
                 raw_k, raw_child = entry
                 keys_list.append(str(raw_k.name) if isinstance(raw_k, jax_tree_util.GetAttrKey) else str(raw_k))
                 vals_list.append(raw_child)
-            return tuple(vals_list), tuple(keys_list)
+            return tuple(vals_list), tuple(keys_list), aux
 
-        def _ufwk_adapter(keys: tuple[str, ...], children: Sequence[PyTree]) -> PyTree:
-            """Adapt zero_jax unflatten_func to zero_chex UnflattenFn signature.
+        def _ufwk_adapter(keys: tuple[str, ...], aux: PyTree, children: Sequence[PyTree]) -> PyTree:
+            """Adapt zero_jax unflatten_func to pure UnflattenWithAuxFn signature.
 
             Args:
                 keys: Child key names.
+                aux: Auxiliary payload stored on PyTreeDef.aux_data.
                 children: Sequence of child values.
 
             Returns:
                 Reconstructed custom node instance.
             """
-            aux_val = _EXTERNAL_AUX_CACHE.get(cls, keys)
-            return jax_unflat(aux_val, list(children))
+            _ = keys
+            return jax_unflat(aux, list(children))
 
         return _fwk_adapter, _ufwk_adapter
     if cls in jax_tree_util._pytree_registry:
         jax_flat, jax_unflat = jax_tree_util._pytree_registry[cls]
 
-        def _flat_adapter(obj: CustomDataclassInstance) -> tuple[tuple[PyTree, ...], tuple[str, ...]]:
-            """Adapt zero_jax flatten_func to zero_chex FlattenFn signature.
+        def _flat_adapter(obj: CustomDataclassInstance) -> tuple[tuple[PyTree, ...], tuple[str, ...], PyTree]:
+            """Adapt zero_jax flatten_func to pure FlattenWithAuxFn signature.
 
             Args:
                 obj: Custom node instance to flatten.
 
             Returns:
-                Tuple of (child_values, positional_keys).
+                Tuple of (child_values, positional_keys, aux).
             """
             children_iter, aux = jax_flat(obj)
-            _EXTERNAL_AUX_CACHE[cls] = aux
             vals = tuple(children_iter)
             keys = tuple(str(i) for i in range(len(vals)))
-            return vals, keys
+            return vals, keys, aux
 
-        def _uflat_adapter(keys: tuple[str, ...], children: Sequence[PyTree]) -> PyTree:
-            """Adapt zero_jax unflatten_func to zero_chex UnflattenFn signature.
+        def _uflat_adapter(keys: tuple[str, ...], aux: PyTree, children: Sequence[PyTree]) -> PyTree:
+            """Adapt zero_jax unflatten_func to pure UnflattenWithAuxFn signature.
 
             Args:
                 keys: Positional key names.
+                aux: Auxiliary payload stored on PyTreeDef.aux_data.
                 children: Sequence of child values.
 
             Returns:
                 Reconstructed custom node instance.
             """
-            aux_val = _EXTERNAL_AUX_CACHE.get(cls, keys)
-            return jax_unflat(aux_val, list(children))
+            _ = keys
+            return jax_unflat(aux, list(children))
 
         return _flat_adapter, _uflat_adapter
     return None
@@ -238,19 +264,17 @@ def _is_leaf_value(node: PyTree) -> TypeGuard[LeafValue]:
     Returns:
         True if node is a leaf value rather than a traversable container.
     """
-    if isinstance(node, (MaskedNode, SerializedArray)):
-        return True
-    if isinstance(node, (Record, MappableDataclassProtocol, _OptStateDataclassBase)) or _is_registered_custom_node_cls(
-        type(node)
-    ):
+    if isinstance(node, MappableDataclassProtocol) or _is_registered_custom_node_cls(type(node)):
         return False
+    if isinstance(node, MetadataArrayProtocol) and isinstance(node.metadata, ArrayMetadataDescriptorProtocol):
+        return True
     if isinstance(
         node,
         (
             ArrayProtocol,
+            NestedToListArrayProtocol,
+            ArrayMetadataDescriptorProtocol,
             VariableLeafProtocol,
-            SharedMemoryArray,
-            SharedMemoryArrayMetadata,
             TensorSpec,
             LogicalNode,
         ),
@@ -274,7 +298,6 @@ def _is_leaf_value(node: PyTree) -> TypeGuard[LeafValue]:
             DevicesMethodProtocol,
             ShardingAttrProtocol,
             DTypeAttrProtocol,
-            OptStateLeafProtocol,
             DataclassInstanceProtocol,
             TaylorScalarProtocol,
         ),
@@ -318,15 +341,6 @@ def tree_flatten_with_path(
         Returns:
             PyTreeDef describing the visited subtree.
         """
-        if isinstance(node, Record):
-            rec_child_def = _visit(node.data, path + ("data",))
-            return PyTreeDef(
-                node_type="record",
-                keys=("data",),
-                children=(rec_child_def,),
-                aux_metadata=node.metadata,
-            )
-
         if isinstance(node, (MappableDataclassProtocol, DataclassInstanceProtocol)) and (
             isinstance(node, MappableDataclassProtocol) or _is_registered_custom_node_cls(type(node))
         ):
@@ -334,11 +348,12 @@ def tree_flatten_with_path(
             custom_entry = _lookup_custom_pytree_node(node_cls)
             if custom_entry is not None:
                 flatten_fn, _ = custom_entry
-                children_vals, field_names = flatten_fn(node)
+                children_vals, field_names, aux_val = flatten_fn(node)
             else:
                 assert isinstance(node, MappableDataclassProtocol)
                 field_names = node.chex_mappable_fields()
                 children_vals = node.chex_field_values()
+                aux_val = None
             child_defs = tuple(
                 _visit(child_val, path + (field_name,))
                 for field_name, child_val in zip(field_names, children_vals, strict=False)
@@ -348,6 +363,7 @@ def tree_flatten_with_path(
                 keys=field_names,
                 children=child_defs,
                 custom_cls=node_cls,
+                aux_data=aux_val,
             )
 
         if not _is_leaf_value(node):
@@ -478,8 +494,6 @@ def tree_unflatten(treedef: PyTreeDef, leaves: Iterable[LeafValue]) -> PyTree:
         if current_def.node_type == "leaf":
             return next(leaf_iter)
         built_children = tuple(_build(child) for child in current_def.children)
-        if current_def.node_type == "record":
-            return Record(metadata=current_def.aux_metadata, data=built_children[0])
         if current_def.node_type == "list":
             return list(built_children)
         if current_def.node_type == "tuple":
@@ -495,7 +509,7 @@ def tree_unflatten(treedef: PyTreeDef, leaves: Iterable[LeafValue]) -> PyTree:
                 if custom_entry is not None:
                     _, unflatten_fn = custom_entry
                     str_keys = tuple(str(k) for k in current_def.keys)
-                    return unflatten_fn(str_keys, built_children)
+                    return unflatten_fn(str_keys, current_def.aux_data, built_children)
                 kwargs = {str(k): child_val for k, child_val in zip(current_def.keys, built_children, strict=False)}
                 return custom_cls(**kwargs)
             assert _is_state_mapping_cls(custom_cls)
@@ -549,7 +563,7 @@ def _leaf_is_truthy(leaf: LeafValue) -> bool:
         True if the leaf (or every scalar in an array leaf) is truthy.
     """
     inner = leaf.value if isinstance(leaf, VariableLeafProtocol) else leaf
-    if isinstance(inner, (ArrayProtocol, SerializedArray)):
+    if isinstance(inner, (ArrayProtocol, NestedToListArrayProtocol)):
         return all(bool(x) for x in _extract_flat_scalars(inner))
     return bool(inner)
 

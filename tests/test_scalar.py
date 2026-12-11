@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import pytest
 import zero_jax.numpy as jnp
-from zero_flax.nnx.variables import Param
 
 from zero_chex import (
     assert_scalar,
@@ -13,7 +12,39 @@ from zero_chex import (
     assert_scalar_non_negative,
     assert_scalar_positive,
 )
-from zero_chex.types import ZeroArray, is_scalar
+from zero_chex.types import PyTree, VariableLeafProtocol, ZeroArray, is_scalar
+
+
+class _VariableLeafStub:
+    """Structural stub implementing VariableLeafProtocol without external framework imports."""
+
+    def __init__(self, value: PyTree) -> None:
+        """Initialize stub with wrapped PyTree value.
+
+        Args:
+            value: Inner array or scalar value.
+        """
+        self._value = value
+
+    @property
+    def value(self) -> PyTree:
+        """Return wrapped PyTree value."""
+        return self._value
+
+    def copy(self) -> VariableLeafProtocol:
+        """Return a shallow copy of this variable stub."""
+        return _VariableLeafStub(self._value)
+
+    def replace(self, value: PyTree | None = None) -> VariableLeafProtocol:
+        """Return a new variable stub with updated value.
+
+        Args:
+            value: Optional replacement value.
+
+        Returns:
+            Updated VariableLeafProtocol stub.
+        """
+        return _VariableLeafStub(self._value if value is None else value)
 
 
 class _DummyZeroDimShape:
@@ -70,9 +101,10 @@ def test_assert_scalar() -> None:
     assert_scalar(1 + 2j)
     assert_scalar(ZeroArray(3.0))
     assert_scalar(ZeroArray(1 + 2j))
-    assert_scalar(Param(jnp.array(3.0)))
-    assert is_scalar(Param(jnp.array(3.0)))
-    assert not is_scalar(Param(jnp.array([1.0, 2.0])))
+    var_scalar = _VariableLeafStub(jnp.array(3.0))
+    assert_scalar(var_scalar.copy())
+    assert is_scalar(var_scalar)
+    assert not is_scalar(var_scalar.replace(jnp.array([1.0, 2.0])))
 
     with pytest.raises(AssertionError, match="empty 0-D array"):
         assert_scalar(_DummyEmptyZeroDimArray())

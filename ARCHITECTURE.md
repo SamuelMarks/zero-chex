@@ -83,7 +83,7 @@ The computational heart. Implements:
 
 ### 3. Frontends (`zero-*`) (Tiers 3 & 4)
 * **`zero-jax`**: Mimics the JAX API (`jnp`, `lax`, `jit`, `grad`, `vmap`). Uses Pytree flattening to route state safely into the compiler tape.
-* **`zero-chex`**: Typing and shape assertions (deeply integrated with `zero-optax` and `zero-jax`).
+* **`zero-chex`**: Typing and shape assertions (integrated with `zero-jax` and `ml-switcheroo-compiler`).
 * **`zero-grain`**: Deterministic data loading and transformations.
 * **`zero-orbax`**: Checkpoint loading (`.msgpack`/`tensorstore`) for PyTrees.
 * **`zero-optax`**: Provides standard optimization schedules and gradient transformations matching Google's `optax`.

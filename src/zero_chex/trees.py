@@ -49,16 +49,15 @@ from zero_chex._src.tree_util import (
 )
 from zero_chex.assertions import _match_single_shape_result, _to_dim_matcher_list
 from zero_chex.types import (
+    ArrayMetadataDescriptorProtocol,
     ArrayProtocol,
     DTypeAttrProtocol,
     LeafValue,
-    MaskedNode,
+    MetadataArrayProtocol,
+    NestedToListArrayProtocol,
     PyTree,
     Scalar,
-    SerializedArray,
     ShapeOnlyProtocol,
-    SharedMemoryArray,
-    SharedMemoryArrayMetadata,
     TShapeMatcher,
     VariableLeafProtocol,
 )
@@ -123,14 +122,14 @@ def _leaf_close(
     Returns:
         True if all corresponding elements are close within tolerance.
     """
-    if isinstance(l1, MaskedNode) or isinstance(l2, MaskedNode):
-        return isinstance(l1, MaskedNode) and isinstance(l2, MaskedNode)
     if _get_shape(l1) != _get_shape(l2):
         return False
     s1 = _extract_flat_scalars(l1)
     s2 = _extract_flat_scalars(l2)
     if not s1 and not s2:
         return bool(l1 == l2)
+    if len(s1) != len(s2):
+        return False
     for a, b in zip(s1, s2, strict=False):
         if _scalar_is_nan(a) or _scalar_is_nan(b):
             if equal_nan and _scalar_is_nan(a) and _scalar_is_nan(b):
@@ -269,8 +268,6 @@ def _leaf_equal(l1: LeafValue, l2: LeafValue, strict: bool = False, equal_nan: b
     Returns:
         True if leaves are equal.
     """
-    if isinstance(l1, MaskedNode) or isinstance(l2, MaskedNode):
-        return isinstance(l1, MaskedNode) and isinstance(l2, MaskedNode)
     if _get_shape(l1) != _get_shape(l2):
         return False
     if strict:
@@ -280,16 +277,18 @@ def _leaf_equal(l1: LeafValue, l2: LeafValue, strict: bool = False, equal_nan: b
             return False
     s1 = _extract_flat_scalars(l1)
     s2 = _extract_flat_scalars(l2)
-    if s1 or s2:
-        for a, b in zip(s1, s2, strict=False):
-            if equal_nan and _scalar_is_nan(a) and _scalar_is_nan(b):
-                continue
-            if isinstance(a, bool) != isinstance(b, bool):
-                return False
-            if a != b:
-                return False
-        return True
-    return bool(l1 == l2)
+    if not s1 and not s2:
+        return bool(l1 == l2)
+    if len(s1) != len(s2):
+        return False
+    for a, b in zip(s1, s2, strict=False):
+        if equal_nan and _scalar_is_nan(a) and _scalar_is_nan(b):
+            continue
+        if isinstance(a, bool) != isinstance(b, bool):
+            return False
+        if a != b:
+            return False
+    return True
 
 
 def _both_leaves_identical_nans(
@@ -429,15 +428,22 @@ def assert_tree_has_only_ndarrays(
     path_leaves, _ = tree_flatten_with_path(tree)
     for path, leaf in path_leaves:
         inner = leaf.value if isinstance(leaf, VariableLeafProtocol) else leaf
-        is_ndarray = isinstance(
-            inner,
-            (
-                ArrayProtocol,
-                SharedMemoryArray,
-                SharedMemoryArrayMetadata,
-                TensorSpec,
-            ),
-        ) or (isinstance(inner, ShapeOnlyProtocol) and _has_valid_shape_tuple(inner))
+        is_meta_arr = isinstance(inner, MetadataArrayProtocol) and isinstance(
+            inner.metadata, ArrayMetadataDescriptorProtocol
+        )
+        is_ndarray = (
+            is_meta_arr
+            or isinstance(
+                inner,
+                (
+                    ArrayProtocol,
+                    NestedToListArrayProtocol,
+                    ArrayMetadataDescriptorProtocol,
+                    TensorSpec,
+                ),
+            )
+            or (isinstance(inner, ShapeOnlyProtocol) and _has_valid_shape_tuple(inner))
+        )
         if not is_ndarray:
             _raise_chex_error(
                 f"Tree leaf {leaf!r} at {_format_path(path)} of type {type(leaf).__name__} is not an ndarray.",
@@ -812,6 +818,29 @@ def assert_trees_all_equal(
     )
 
 
+def _has_explicit_dtype(val: PyTree) -> bool:
+    """Check whether an unwrapped PyTree leaf exposes an explicit array or tensor dtype.
+
+    Args:
+        val: Unwrapped PyTree leaf value to inspect.
+
+    Returns:
+        True if val exposes a structural array/tensor dtype rather than being a plain Python scalar or sentinel.
+    """
+    if isinstance(val, MetadataArrayProtocol) and isinstance(val.metadata, ArrayMetadataDescriptorProtocol):
+        return True
+    return isinstance(
+        val,
+        (
+            ArrayProtocol,
+            NestedToListArrayProtocol,
+            ArrayMetadataDescriptorProtocol,
+            DTypeAttrProtocol,
+            TensorSpec,
+        ),
+    )
+
+
 def assert_trees_all_equal_dtypes(
     *trees: PyTree,
     custom_message: str | None = None,
@@ -848,11 +877,7 @@ def assert_trees_all_equal_dtypes(
         for (path, l1), l2 in zip(path_leaves0, other_leaves, strict=False):
             inner1 = l1.value if isinstance(l1, VariableLeafProtocol) else l1
             inner2 = l2.value if isinstance(l2, VariableLeafProtocol) else l2
-            if isinstance(inner1, MaskedNode) and isinstance(inner2, MaskedNode):
-                continue
-            if not isinstance(
-                inner1, (ArrayProtocol, SerializedArray, DTypeAttrProtocol, TensorSpec)
-            ) or not isinstance(inner2, (ArrayProtocol, SerializedArray, DTypeAttrProtocol, TensorSpec)):
+            if not _has_explicit_dtype(inner1) or not _has_explicit_dtype(inner2):
                 _raise_chex_error(
                     f"Leaf {l1!r} or {l2!r} at {_format_path(path)} is not a (j-)np array exposing dtype.",
                     custom_message=custom_message,
@@ -860,9 +885,11 @@ def assert_trees_all_equal_dtypes(
                     include_default_message=include_default_message,
                     exception_type=exception_type,
                 )
-            if not _dtypes_match(inner1.dtype, inner2.dtype):
+            dt1 = _get_type(inner1)
+            dt2 = _get_type(inner2)
+            if not _dtypes_match(dt1, dt2):
                 _raise_chex_error(
-                    f"Leaf dtypes do not match at {_format_path(path)}: {inner1.dtype!r} != {inner2.dtype!r}.",
+                    f"Leaf dtypes do not match at {_format_path(path)}: {dt1!r} != {dt2!r}.",
                     custom_message=custom_message,
                     custom_message_format_vars=custom_message_format_vars,
                     include_default_message=include_default_message,

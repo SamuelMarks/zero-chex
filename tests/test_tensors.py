@@ -6,10 +6,8 @@ import pytest
 import zero_jax.numpy as jnp
 from ml_switcheroo_compiler.core.dtype import DType as CompilerDType
 from ml_switcheroo_compiler.core.tensor import Tensor as CompilerTensor
-from ml_switcheroo_compiler.core.tensor import TensorConfig
+from ml_switcheroo_compiler.core.tensor import TensorConfig, as_tensor_obj
 from ml_switcheroo_ir import DType, TensorShape, TensorSpec
-from zero_flax.nnx.variables import Param
-from zero_grain import SharedMemoryArray
 
 from zero_chex import (
     assert_axis_dimension,
@@ -42,7 +40,111 @@ from zero_chex._src.asserts_internal import (
     normalize_dtype_str as _normalize_dtype,
 )
 from zero_chex.assertions import _dim_matches
-from zero_chex.types import ZeroArray
+from zero_chex.types import NestedScalarSequence, PyTree, Scalar, VariableLeafProtocol, ZeroArray
+
+
+class _VariableLeafStub:
+    """Structural stub implementing VariableLeafProtocol for tensor assertion tests."""
+
+    def __init__(self, value: PyTree) -> None:
+        """Initialize variable stub with inner value.
+
+        Args:
+            value: Wrapped tensor or scalar value.
+        """
+        self._value = value
+
+    @property
+    def value(self) -> PyTree:
+        """Return wrapped tensor or scalar value."""
+        return self._value
+
+    def copy(self) -> VariableLeafProtocol:
+        """Return shallow copy of variable stub."""
+        return _VariableLeafStub(self._value)
+
+    def replace(self, value: PyTree | None = None) -> VariableLeafProtocol:
+        """Return variable stub with replaced value.
+
+        Args:
+            value: Optional replacement value.
+
+        Returns:
+            Updated VariableLeafProtocol stub.
+        """
+        return _VariableLeafStub(self._value if value is None else value)
+
+
+class _ArrayMetaStub:
+    """Structural stub implementing ArrayMetadataDescriptorProtocol."""
+
+    def __init__(self, shape: tuple[int, ...], dtype: str) -> None:
+        """Initialize metadata stub with shape and dtype.
+
+        Args:
+            shape: Array shape tuple.
+            dtype: Canonical dtype string.
+        """
+        self._shape = shape
+        self._dtype = dtype
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        """Return shape tuple."""
+        return self._shape
+
+    @property
+    def dtype(self) -> str:
+        """Return dtype string."""
+        return self._dtype
+
+
+class _MetadataArrayStub:
+    """Structural stub implementing MetadataArrayProtocol."""
+
+    def __init__(self, shape: tuple[int, ...], dtype: str) -> None:
+        """Initialize metadata-backed array stub.
+
+        Args:
+            shape: Array shape tuple.
+            dtype: Canonical dtype string.
+        """
+        self._meta = _ArrayMetaStub(shape, dtype)
+
+    @property
+    def metadata(self) -> _ArrayMetaStub:
+        """Return metadata descriptor."""
+        return self._meta
+
+
+class _SerializedBufferStub:
+    """Structural stub implementing NestedToListArrayProtocol."""
+
+    def __init__(self, data: NestedScalarSequence | Scalar, shape: tuple[int, ...], dtype: str) -> None:
+        """Initialize serialized buffer stub.
+
+        Args:
+            data: Nested list or 0-D scalar payload.
+            shape: Static shape tuple.
+            dtype: Canonical dtype string.
+        """
+        self._data = data
+        self._shape = shape
+        self._dtype = dtype
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        """Return static shape tuple."""
+        return self._shape
+
+    @property
+    def dtype(self) -> str:
+        """Return canonical dtype string."""
+        return self._dtype
+
+    def tolist(self) -> NestedScalarSequence | Scalar:
+        """Return nested list or scalar payload."""
+        return self._data
 
 
 class _CustomDTypeName:
@@ -338,14 +440,14 @@ def test_assert_rank_shape_size_type() -> None:
 
 
 def test_cross_ecosystem_tensor_assertions() -> None:
-    """Test tensor assertions on zero_jax, ml_switcheroo_compiler, zero_flax, and zero_grain objects."""
+    """Test tensor assertions on zero_jax, ml_switcheroo_compiler, and structural protocol objects."""
     j_arr = jnp.zeros((2, 3, 4), dtype="float32")
     assert isinstance(j_arr, jnp.ndarray)
     c_ten = CompilerTensor(
         [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]],
         TensorConfig(shape=(2, 4), dtype=CompilerDType.float32),
     )
-    p_var = Param(j_arr)
+    p_var = _VariableLeafStub(j_arr)
 
     assert_shape(j_arr, (2, 3, 4))
     assert_shape(c_ten, (2, 4))
@@ -367,12 +469,10 @@ def test_cross_ecosystem_tensor_assertions() -> None:
     assert_is_broadcastable(j_arr.shape, (1, 3, 4))
     assert_is_broadcastable(c_ten.shape, (2, 1))
 
-    shm_arr = SharedMemoryArray((2, 3), "float32")
-    try:
-        assert_shape(shm_arr, (2, 3))
-        assert_type(shm_arr, DType.float32)
-    finally:
-        shm_arr.unlink_on_del()
+    shm_arr = _MetadataArrayStub((2, 3), "float32")
+    shm_0d = _MetadataArrayStub((), "float32")
+    assert_shape(shm_arr, (2, 3))
+    assert_type(shm_arr, DType.float32)
 
     with pytest.raises(ValueError, match=r"\[Chex\] Assertion failed: shape mismatch on batch 4"):
         assert_shape(
@@ -384,10 +484,12 @@ def test_cross_ecosystem_tensor_assertions() -> None:
             exception_type=ValueError,
         )
 
-    # Test bidirectional ZeroArray <-> zero_jax.numpy.ndarray and SerializedArray
-    from zero_orbax.core import SerializedArray
-
+    # Test bidirectional ZeroArray <-> zero_jax.numpy.ndarray, CompilerTensor, and NestedToListArrayProtocol
     from zero_chex.types import is_array, is_scalar
+
+    assert is_array(shm_arr)
+    assert is_scalar(shm_0d)
+    assert not is_scalar(shm_arr)
 
     z2d = ZeroArray([[1.0, 2.0], [3.0, 4.0]])
     assert z2d.tolist() == [[1.0, 2.0], [3.0, 4.0]]
@@ -398,6 +500,8 @@ def test_cross_ecosystem_tensor_assertions() -> None:
     assert z_roundtrip == z2d
     z_from_ct = ZeroArray(c_ten)
     assert z_from_ct.shape == (2, 4)
+    z_from_ct0 = ZeroArray(as_tensor_obj(7.0))
+    assert z_from_ct0.shape == ()
     z_from_z = ZeroArray(z2d)
     assert z_from_z == z2d
     z0d = ZeroArray(jnp.array(3.0))
@@ -410,8 +514,9 @@ def test_cross_ecosystem_tensor_assertions() -> None:
     assert ZeroArray(1 + 2j, dtype=complex).to_jax_array().shape == ()
     assert ZeroArray(1.0, dtype=_CustomDTypeName("float32")).to_jax_array().shape == ()
 
-    sa = SerializedArray([[1.0, 2.0], [3.0, 4.0]], shape=(2, 2), dtype="float32")
-    sa0 = SerializedArray(2.0, shape=(), dtype="float32")
+    sa = _SerializedBufferStub([[1.0, 2.0], [3.0, 4.0]], shape=(2, 2), dtype="float32")
+    sa0 = _SerializedBufferStub(2.0, shape=(), dtype="float32")
+    assert ZeroArray(sa0).tolist() == 2.0
     assert is_array(sa)
     assert is_scalar(sa0)
     assert not is_scalar(sa)

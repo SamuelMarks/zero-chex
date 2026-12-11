@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from ml_switcheroo_compiler.core.device import Device as CompilerDevice
 from zero_jax._types import ArrayProtocol as JaxArrayProtocol
@@ -30,15 +30,14 @@ from zero_chex.types import (
     Device,
     DeviceProtocol,
     DevicesMethodProtocol,
-    FlaxVariable,
-    GlobalArraySharding,
     JaxNdarray,
     LeafValue,
+    MetadataVariableLeafProtocol,
     NamedSharding,
+    NestedToListArrayProtocol,
     PartitionSpec,
     PyTree,
     Scalar,
-    SerializedArray,
     ShardingAttrProtocol,
     ShardingProtocol,
     SingleDeviceSharding,
@@ -70,7 +69,7 @@ def _coerce_device_item(
 
 def _extract_sharding_obj(
     leaf: LeafValue,
-) -> ShardingProtocol | NamedSharding | PartitionSpec | GlobalArraySharding | SingleDeviceSharding | None:
+) -> ShardingProtocol | NamedSharding | PartitionSpec | SingleDeviceSharding | None:
     """Extract the active sharding descriptor from a leaf, Variable metadata, or inner array.
 
     Args:
@@ -79,14 +78,15 @@ def _extract_sharding_obj(
     Returns:
         Sharding descriptor or None if unsharded.
     """
-    if isinstance(leaf, FlaxVariable):
-        meta_sharding = leaf.metadata.get("sharding")
-        if isinstance(meta_sharding, Sequence) and not isinstance(meta_sharding, str) and len(meta_sharding) > 0:
-            return PartitionSpec(tuple(str(axis) for axis in meta_sharding))
+    if isinstance(leaf, VariableLeafProtocol):
+        if isinstance(leaf, MetadataVariableLeafProtocol) and isinstance(leaf.metadata, Mapping):
+            meta_sharding = leaf.metadata.get("sharding")
+            if isinstance(meta_sharding, Sequence) and not isinstance(meta_sharding, str) and len(meta_sharding) > 0:
+                return PartitionSpec(tuple(str(axis) for axis in meta_sharding))
         inner_val = leaf.value
         if isinstance(
             inner_val,
-            (JaxNdarray, ShardingAttrProtocol, FlaxVariable, VariableLeafProtocol),
+            (JaxNdarray, ShardingAttrProtocol, VariableLeafProtocol),
         ):
             return _extract_sharding_obj(inner_val)
         return None
@@ -94,7 +94,7 @@ def _extract_sharding_obj(
         raw_s = leaf._sharding
         if isinstance(
             raw_s,
-            (NamedSharding, PartitionSpec, GlobalArraySharding, SingleDeviceSharding, ShardingProtocol),
+            (NamedSharding, PartitionSpec, SingleDeviceSharding, ShardingProtocol),
         ):
             return raw_s
         return None
@@ -131,7 +131,7 @@ def _extract_leaf_devices(leaf: LeafValue) -> Sequence[DeviceProtocol] | None:
         inner = leaf.value
         if isinstance(
             inner,
-            (DevicesMethodProtocol, JaxNdarray, CompilerTensor, SerializedArray, VariableLeafProtocol),
+            (DevicesMethodProtocol, JaxNdarray, CompilerTensor, NestedToListArrayProtocol, VariableLeafProtocol),
         ):
             return _extract_leaf_devices(inner)
         return None
@@ -146,7 +146,7 @@ def _extract_leaf_devices(leaf: LeafValue) -> Sequence[DeviceProtocol] | None:
     if isinstance(leaf, CompilerTensor):
         c_dev = leaf.device
         return (Device(c_dev.type.lower(), c_dev.index),)
-    if isinstance(leaf, SerializedArray):
+    if isinstance(leaf, NestedToListArrayProtocol):
         return (Device("cpu", 0),)
     return None
 
@@ -293,15 +293,13 @@ def _check_sharding(leaf: LeafValue) -> bool:
         leaf: The PyTree leaf to inspect.
 
     Returns:
-        True if leaf has a non-None NamedSharding, PartitionSpec, GlobalArraySharding, or ShardingProtocol.
+        True if leaf has a non-None NamedSharding, PartitionSpec, or ShardingProtocol.
     """
     sharding = _extract_sharding_obj(leaf)
     if sharding is None or isinstance(sharding, SingleDeviceSharding):
         return False
     if isinstance(sharding, PartitionSpec):
         return len(sharding.axes) > 0 and any(p is not None for p in sharding.axes)
-    if isinstance(sharding, GlobalArraySharding):
-        return True
     return len(sharding.device_set) > 0
 
 
@@ -404,7 +402,9 @@ def assert_tree_is_on_host(
                 exception_type=exception_type,
             )
         inner = leaf.value if isinstance(leaf, VariableLeafProtocol) else leaf
-        if isinstance(inner, SerializedArray):
+        if isinstance(inner, NestedToListArrayProtocol) and not isinstance(
+            inner, (DevicesMethodProtocol, JaxNdarray, CompilerTensor)
+        ):
             continue
         devs = _extract_leaf_devices(leaf)
         if devs is not None:

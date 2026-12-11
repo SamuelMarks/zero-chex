@@ -58,10 +58,6 @@ python_version = "3.10"
 mypy_path = [
     "src",
     "../zero-jax/src",
-    "../zero-flax/src",
-    "../zero-grain/src",
-    "../zero-optax/src",
-    "../zero-orbax/src",
 ]
 files = ["src", "tests", "scripts"]
 plugins = ["pydantic.mypy"]
@@ -110,14 +106,6 @@ disallow_any_explicit = false
 module = [
     "zero_jax",
     "zero_jax.*",
-    "zero_flax",
-    "zero_flax.*",
-    "zero_grain",
-    "zero_grain.*",
-    "zero_optax",
-    "zero_optax.*",
-    "zero_orbax",
-    "zero_orbax.*",
 ]
 follow_imports = "silent"
 disallow_any_explicit = false

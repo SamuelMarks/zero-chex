@@ -12,18 +12,8 @@ import zero_jax.numpy as jnp
 from ml_switcheroo_compiler.core.dtype import DType as CompilerDType
 from ml_switcheroo_compiler.core.tensor import Tensor as CompilerTensor
 from ml_switcheroo_ir import DType, LogicalNode, PartitionSpec, SymInt, SymNode, TensorShape, TensorSpec
-from zero_flax.core import FrozenDict
-from zero_flax.nnx import OptState as FlaxOptState
-from zero_flax.nnx import OptVariable as FlaxOptVariable
-from zero_flax.nnx import State as FlaxState
-from zero_flax.nnx.variables import Variable as FlaxVariable
-from zero_grain.record import Record, RecordMetadata
-from zero_grain.shared_memory_array import SharedMemoryArray, SharedMemoryArrayMetadata
 from zero_jax.numpy import ndarray as JaxNdarray
 from zero_jax.sharding import NamedSharding, SingleDeviceSharding
-from zero_optax import MaskedNode, OptState
-from zero_optax.base import _OptStateDataclassBase
-from zero_orbax.core import GlobalArraySharding, SerializedArray
 
 
 @runtime_checkable
@@ -89,6 +79,50 @@ class ToListProtocol(Protocol):
 
 
 @runtime_checkable
+class NestedToListArrayProtocol(Protocol):
+    """Protocol for array-like buffers exposing `shape`, `dtype`, and nested `tolist()`."""
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        """Return the dimensions of the array buffer as a tuple of integers."""
+        ...
+
+    @property
+    def dtype(self) -> DType | CompilerDType | DTypeLikeProtocol | str | type[Scalar]:
+        """Return the element data type of the array buffer."""
+        ...
+
+    def tolist(self) -> NestedScalarSequence | Scalar:
+        """Return the nested Python list (or 0-D scalar) representation of the buffer."""
+        ...
+
+
+@runtime_checkable
+class ArrayMetadataDescriptorProtocol(Protocol):
+    """Protocol for array metadata descriptors exposing `shape` and `dtype`."""
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        """Return the shape tuple recorded in the metadata descriptor."""
+        ...
+
+    @property
+    def dtype(self) -> DType | CompilerDType | DTypeLikeProtocol | str | type[Scalar]:
+        """Return the dtype recorded in the metadata descriptor."""
+        ...
+
+
+@runtime_checkable
+class MetadataArrayProtocol(Protocol):
+    """Protocol for external or shared-memory array handles exposing a `.metadata` descriptor."""
+
+    @property
+    def metadata(self) -> ArrayMetadataDescriptorProtocol:
+        """Return the array metadata descriptor carrying `shape` and `dtype`."""
+        ...
+
+
+@runtime_checkable
 class ArrayProtocol(Protocol):
     """Protocol for n-dimensional array and tensor objects."""
 
@@ -115,7 +149,7 @@ class ArrayProtocol(Protocol):
 
 @runtime_checkable
 class VariableLeafProtocol(Protocol):
-    """Protocol for NNX-style Variable leaf containers wrapping an inner array or scalar value."""
+    """Protocol for Variable leaf containers wrapping an inner array or scalar value."""
 
     @property
     def value(self) -> PyTree:
@@ -139,8 +173,18 @@ class VariableLeafProtocol(Protocol):
 
 
 @runtime_checkable
+class MetadataVariableLeafProtocol(VariableLeafProtocol, Protocol):
+    """Protocol for Variable leaf containers carrying a metadata mapping (such as sharding axes)."""
+
+    @property
+    def metadata(self) -> Mapping[str, PyTree]:
+        """Return the metadata mapping attached to the variable container."""
+        ...
+
+
+@runtime_checkable
 class NamedTuplePyTreeProtocol(Protocol):
-    """Protocol for NamedTuple PyTree containers such as zero-optax OptState tuples."""
+    """Protocol for NamedTuple PyTree containers exposing `_fields` and `_make`."""
 
     @property
     def _fields(self) -> tuple[str, ...]:
@@ -169,18 +213,8 @@ class NamedTuplePyTreeProtocol(Protocol):
 
 
 @runtime_checkable
-class OptStateLeafProtocol(Protocol):
-    """Protocol for zero-optax dataclass OptState leaf containers exposing `_fields`."""
-
-    @property
-    def _fields(self) -> tuple[str, ...]:
-        """Return the tuple of field names defined on the state class."""
-        ...
-
-
-@runtime_checkable
 class StateMappingProtocol(Protocol):
-    """Protocol for custom mapping PyTree containers such as Flax State and FrozenDict."""
+    """Protocol for custom immutable or state mapping PyTree containers."""
 
     def __init__(self, mapping: Mapping[str, PyTree] | None = None) -> None:
         """Initialize the mapping container from a dictionary of child entries.
@@ -399,12 +433,12 @@ def _unflatten_to_nested(
 
 
 def _flatten_nested_data(
-    data: NestedScalarSequence | Scalar | JaxNdarray | CompilerTensor | SerializedArray | ArrayProtocol,
+    data: NestedScalarSequence | Scalar | JaxNdarray | CompilerTensor | NestedToListArrayProtocol | ArrayProtocol,
 ) -> tuple[list[Scalar], tuple[int, ...]]:
     """Recursively flatten a scalar, array, or nested sequence of scalars and infer its shape.
 
     Args:
-        data: A scalar, ecosystem array, or nested sequence of scalars.
+        data: A scalar, array, or nested sequence of scalars.
 
     Returns:
         A tuple of (flat_scalar_list, inferred_shape_tuple).
@@ -412,22 +446,22 @@ def _flatten_nested_data(
     Raises:
         ValueError: If nested sequences have ragged (inconsistent) sub-shapes.
     """
-    if isinstance(data, (JaxNdarray, SerializedArray)):
-        nested = data.tolist()
-        if isinstance(nested, (int, float, complex, bool)):
-            return [nested], tuple(int(d) for d in data.shape)
-        if isinstance(nested, Sequence):
-            flat_arr, _ = _flatten_nested_data(nested)
-            return flat_arr, tuple(int(d) for d in data.shape)
     if isinstance(data, CompilerTensor):
         raw_arr = data.to_backend_array().tolist()
         if isinstance(raw_arr, (int, float, complex, bool)):
             return [raw_arr], tuple(int(d) for d in data.shape)
-        if isinstance(raw_arr, Sequence):
-            flat_ct, _ = _flatten_nested_data(raw_arr)
-            return flat_ct, tuple(int(d) for d in data.shape)
+        assert isinstance(raw_arr, Sequence)
+        flat_ct, _ = _flatten_nested_data(raw_arr)
+        return flat_ct, tuple(int(d) for d in data.shape)
     if isinstance(data, ArrayProtocol) and isinstance(data, ToListProtocol):
         return list(data.to_list()), tuple(int(d) for d in data.shape)
+    if isinstance(data, (JaxNdarray, NestedToListArrayProtocol)):
+        nested = data.tolist()
+        if isinstance(nested, (int, float, complex, bool)):
+            return [nested], tuple(int(d) for d in data.shape)
+        assert isinstance(nested, Sequence)
+        flat_arr, _ = _flatten_nested_data(nested)
+        return flat_arr, tuple(int(d) for d in data.shape)
     if isinstance(data, (int, float, complex, bool)):
         return [data], ()
     if not isinstance(data, Sequence) or not data:
@@ -449,7 +483,7 @@ class ZeroArray:
 
     def __init__(
         self,
-        data: NestedScalarSequence | Scalar | JaxNdarray | CompilerTensor | SerializedArray | ArrayProtocol,
+        data: NestedScalarSequence | Scalar | JaxNdarray | CompilerTensor | NestedToListArrayProtocol | ArrayProtocol,
         shape: Sequence[int] | TensorShape | None = None,
         dtype: DType | CompilerDType | DTypeLikeProtocol | str | type[Scalar] | None = None,
         device: DeviceProtocol | Sequence[DeviceProtocol] | None = None,
@@ -458,7 +492,7 @@ class ZeroArray:
         """Initialize a ZeroArray instance.
 
         Args:
-            data: Scalar, ecosystem array, or (optionally nested) sequence of scalar elements.
+            data: Scalar, array, or (optionally nested) sequence of scalar elements.
             shape: Explicit shape tuple or TensorShape. If None, inferred from data.
             dtype: Data type of the array elements (inferred from array data if None).
             device: Device or sequence of devices where the array resides.
@@ -485,7 +519,7 @@ class ZeroArray:
 
         if dtype is not None:
             self._dtype: DType | CompilerDType | DTypeLikeProtocol | str | type[Scalar] = dtype
-        elif isinstance(data, (JaxNdarray, CompilerTensor, SerializedArray, ArrayProtocol)):
+        elif isinstance(data, (JaxNdarray, CompilerTensor, NestedToListArrayProtocol, ArrayProtocol)):
             self._dtype = str(data.dtype).split(".")[-1].lower()
         else:
             self._dtype = DType.float32
@@ -500,14 +534,14 @@ class ZeroArray:
     @classmethod
     def from_jax_array(
         cls,
-        arr: JaxNdarray | CompilerTensor | SerializedArray | ArrayProtocol,
+        arr: JaxNdarray | CompilerTensor | NestedToListArrayProtocol | ArrayProtocol,
         device: DeviceProtocol | Sequence[DeviceProtocol] | None = None,
         sharding: ShardingProtocol | None = None,
     ) -> ZeroArray:
-        """Construct a ZeroArray from a zero_jax.numpy.ndarray or ecosystem array.
+        """Construct a ZeroArray from a zero_jax.numpy.ndarray or structural array.
 
         Args:
-            arr: Source zero_jax.numpy.ndarray, CompilerTensor, SerializedArray, or ArrayProtocol.
+            arr: Source zero_jax.numpy.ndarray, CompilerTensor, NestedToListArrayProtocol, or ArrayProtocol.
             device: Optional device override.
             sharding: Optional sharding override.
 
@@ -743,7 +777,7 @@ class ZeroArray:
         """
         if isinstance(other, ArrayProtocol) and isinstance(other, ToListProtocol):
             return self._shape == other.shape and self._flat == list(other.to_list())
-        if isinstance(other, (JaxNdarray, SerializedArray)):
+        if isinstance(other, (JaxNdarray, NestedToListArrayProtocol)):
             other_flat, other_shape = _flatten_nested_data(other)
             return self._shape == other_shape and self._flat == other_flat
         if isinstance(other, (int, float, complex, bool)) and self.size == 1:
@@ -785,22 +819,22 @@ class PyTreeDef:
         keys: tuple[DictKey, ...] = (),
         children: tuple[PyTreeDef, ...] = (),
         custom_cls: CustomNodeType | None = None,
-        aux_metadata: RecordMetadata | None = None,
+        aux_data: PyTree = None,
     ) -> None:
         """Initialize a PyTreeDef node.
 
         Args:
-            node_type: Identifier for the container kind ('leaf', 'list', 'tuple', 'dict', 'record', 'custom').
+            node_type: Identifier for the container kind ('leaf', 'list', 'tuple', 'dict', 'custom').
             keys: Mapping or field keys associated with children.
             children: Child PyTreeDef structures.
             custom_cls: Registered custom dataclass, NamedTuple, or State mapping type if applicable.
-            aux_metadata: Optional RecordMetadata preserved when unflattening a zero_grain.Record.
+            aux_data: Optional immutable auxiliary payload preserved for custom registered PyTree nodes.
         """
         self._node_type = node_type
         self._keys = keys
         self._children = children
         self._custom_cls = custom_cls
-        self._aux_metadata = aux_metadata
+        self._aux_data = aux_data
 
     @property
     def node_type(self) -> str:
@@ -839,13 +873,13 @@ class PyTreeDef:
         return self._custom_cls
 
     @property
-    def aux_metadata(self) -> RecordMetadata | None:
-        """Return the auxiliary RecordMetadata if this node represents a zero_grain.Record.
+    def aux_data(self) -> PyTree:
+        """Return the immutable auxiliary payload associated with a custom registered PyTree node.
 
         Returns:
-            RecordMetadata instance or None.
+            Stored auxiliary PyTree payload or None.
         """
-        return self._aux_metadata
+        return self._aux_data
 
     @property
     def num_leaves(self) -> int:
@@ -912,7 +946,8 @@ Array: TypeAlias = (
     ZeroArray
     | CompilerTensor
     | JaxNdarray
-    | SerializedArray
+    | NestedToListArrayProtocol
+    | ArrayMetadataDescriptorProtocol
     | ArrayProtocol
     | ShapeOnlyProtocol
     | TensorSpec
@@ -924,12 +959,9 @@ ArrayNumpy: TypeAlias = Array
 ArraySharded: TypeAlias = ZeroArray | ShardingAttrProtocol | Array
 Numeric: TypeAlias = (
     Array
-    | FlaxVariable[CompilerTensor | JaxNdarray | ZeroArray | Scalar]
-    | FlaxOptState[CompilerTensor | JaxNdarray | ZeroArray | Scalar]
-    | FlaxOptVariable[CompilerTensor | JaxNdarray | ZeroArray | Scalar]
+    | MetadataArrayProtocol
     | VariableLeafProtocol
-    | SharedMemoryArray
-    | SharedMemoryArrayMetadata
+    | MetadataVariableLeafProtocol
     | Scalar
     | TaylorScalarProtocol
     | SymInt
@@ -940,14 +972,12 @@ ArrayDType: TypeAlias = DType | CompilerDType | DTypeLikeProtocol | str | type[S
 PRNGKey: TypeAlias = tuple[int, int] | Array
 LeafValue: TypeAlias = (
     Numeric
-    | MaskedNode
     | str
     | None
     | DeviceProtocol
     | DevicesMethodProtocol
     | ShardingAttrProtocol
     | DTypeAttrProtocol
-    | OptStateLeafProtocol
     | DataclassInstanceProtocol
     | ToListProtocol
 )
@@ -956,11 +986,6 @@ ArrayTree: TypeAlias = Union[
     LeafValue,
     Iterable["ArrayTree"],
     Mapping[DictKey, "ArrayTree"],
-    FrozenDict,
-    FlaxState,
-    Record["ArrayTree"],
-    _OptStateDataclassBase,
-    OptState,
     MappableDataclassProtocol,
     DataclassInstanceProtocol,
     NamedTuplePyTreeProtocol,
@@ -970,11 +995,6 @@ ArrayDeviceTree: TypeAlias = Union[
     LeafValue,
     Iterable["ArrayDeviceTree"],
     Mapping[DictKey, "ArrayDeviceTree"],
-    FrozenDict,
-    FlaxState,
-    Record["ArrayDeviceTree"],
-    _OptStateDataclassBase,
-    OptState,
     MappableDataclassProtocol,
     DataclassInstanceProtocol,
     NamedTuplePyTreeProtocol,
@@ -984,11 +1004,6 @@ ArrayNumpyTree: TypeAlias = Union[
     LeafValue,
     Iterable["ArrayNumpyTree"],
     Mapping[DictKey, "ArrayNumpyTree"],
-    FrozenDict,
-    FlaxState,
-    Record["ArrayNumpyTree"],
-    _OptStateDataclassBase,
-    OptState,
     MappableDataclassProtocol,
     DataclassInstanceProtocol,
     NamedTuplePyTreeProtocol,
@@ -998,11 +1013,6 @@ PyTree: TypeAlias = Union[
     LeafValue,
     Iterable["PyTree"],
     Mapping[DictKey, "PyTree"],
-    FrozenDict,
-    FlaxState,
-    Record["PyTree"],
-    _OptStateDataclassBase,
-    OptState,
     MappableDataclassProtocol,
     DataclassInstanceProtocol,
     NamedTuplePyTreeProtocol,
@@ -1028,8 +1038,10 @@ def is_scalar(val: PyTree) -> bool:
         return True
     if isinstance(val, TensorSpec):
         return len(val.shape) == 0
-    if isinstance(val, (ArrayProtocol, SerializedArray)):
+    if isinstance(val, (ArrayProtocol, NestedToListArrayProtocol)):
         return val.shape == ()
+    if isinstance(val, MetadataArrayProtocol) and isinstance(val.metadata, ArrayMetadataDescriptorProtocol):
+        return tuple(val.metadata.shape) == ()
     if isinstance(val, ShapeOnlyProtocol):
         raw_s = val.shape
         return (len(raw_s.dims) == 0) if isinstance(raw_s, TensorShape) else (raw_s == ())
@@ -1037,22 +1049,24 @@ def is_scalar(val: PyTree) -> bool:
 
 
 def is_array(val: PyTree) -> bool:
-    """Check whether a value satisfies ArrayProtocol, VariableLeafProtocol, SerializedArray, or TensorSpec.
+    """Check whether a value satisfies structural array protocols, VariableLeafProtocol, or TensorSpec.
 
     Args:
         val: Value to inspect.
 
     Returns:
-        True if val implements ArrayProtocol, VariableLeafProtocol, SerializedArray, SharedMemoryArray, or TensorSpec.
+        True if val implements ArrayProtocol, VariableLeafProtocol, NestedToListArrayProtocol,
+        MetadataArrayProtocol, ArrayMetadataDescriptorProtocol, or TensorSpec.
     """
+    if isinstance(val, MetadataArrayProtocol) and isinstance(val.metadata, ArrayMetadataDescriptorProtocol):
+        return True
     return isinstance(
         val,
         (
             ArrayProtocol,
             VariableLeafProtocol,
-            SerializedArray,
-            SharedMemoryArray,
-            SharedMemoryArrayMetadata,
+            NestedToListArrayProtocol,
+            ArrayMetadataDescriptorProtocol,
             TensorSpec,
         ),
     )
@@ -1064,6 +1078,7 @@ __all__ = [
     "ArrayDType",
     "ArrayDevice",
     "ArrayDeviceTree",
+    "ArrayMetadataDescriptorProtocol",
     "ArrayNumpy",
     "ArrayNumpyTree",
     "ArrayProtocol",
@@ -1082,35 +1097,24 @@ __all__ = [
     "DevicesMethodProtocol",
     "DictKey",
     "EllipsisType",
-    "FlaxOptState",
-    "FlaxOptVariable",
-    "FlaxState",
-    "FlaxVariable",
-    "FrozenDict",
-    "GlobalArraySharding",
     "JaxNdarray",
     "LeafValue",
     "MappableDataclassProtocol",
-    "MaskedNode",
+    "MetadataArrayProtocol",
+    "MetadataVariableLeafProtocol",
     "NamedSharding",
     "NamedTuplePyTreeProtocol",
     "NestedScalarSequence",
+    "NestedToListArrayProtocol",
     "Numeric",
-    "OptState",
-    "OptStateLeafProtocol",
     "PRNGKey",
     "PartitionSpec",
     "PmapSharding",
     "PyTree",
     "PyTreeDef",
-    "Record",
-    "RecordMetadata",
     "Scalar",
-    "SerializedArray",
     "Shape",
     "ShapeOnlyProtocol",
-    "SharedMemoryArray",
-    "SharedMemoryArrayMetadata",
     "ShardingAttrProtocol",
     "ShardingProtocol",
     "SingleDeviceSharding",
@@ -1121,7 +1125,6 @@ __all__ = [
     "ToListProtocol",
     "VariableLeafProtocol",
     "ZeroArray",
-    "_OptStateDataclassBase",
     "is_array",
     "is_scalar",
 ]

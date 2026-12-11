@@ -29,30 +29,6 @@ jobs:
         repository: SamuelMarks/zero-jax
         path: zero-jax
 
-    - name: Checkout zero-flax
-      uses: actions/checkout@v7
-      with:
-        repository: SamuelMarks/zero-flax
-        path: zero-flax
-
-    - name: Checkout zero-grain
-      uses: actions/checkout@v7
-      with:
-        repository: SamuelMarks/zero-grain
-        path: zero-grain
-
-    - name: Checkout zero-optax
-      uses: actions/checkout@v7
-      with:
-        repository: SamuelMarks/zero-optax
-        path: zero-optax
-
-    - name: Checkout zero-orbax
-      uses: actions/checkout@v7
-      with:
-        repository: SamuelMarks/zero-orbax
-        path: zero-orbax
-
     - name: Set up Python
       uses: actions/setup-python@v7
       with:
@@ -72,16 +48,14 @@ jobs:
         pip install --no-deps \
           "ml-ecosystem-snapshots @ https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.9/ml_ecosystem_snapshots-0.0.9-py3-none-any.whl"
         pip install --no-deps -e ../zero-jax
-        pip install --no-deps -e ../zero-flax
-        pip install --no-deps -e ../zero-grain
-        pip install --no-deps -e ../zero-optax
-        pip install --no-deps -e ../zero-orbax
         pip install --no-deps -e .
 
     - name: Check 3rd-Party Dependencies & Strict Typing AST Linter
       run: |
         python scripts/check_3rdparty_deps.py
         python scripts/lint_typing.py
+        python scripts/check_docstrings.py
+        python scripts/check_no_any.py
 
     - name: Check Code Formatting (Ruff)
       run: ruff format --check .

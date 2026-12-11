@@ -13,16 +13,12 @@ from typing import Generic, ParamSpec, Protocol, TypeAlias, TypeGuard, TypeVar, 
 import zero_jax
 import zero_jax._config_internal as _jax_cfg
 import zero_jax.numpy as jnp
-import zero_optax._tree as _optax_tree
-import zero_optax.losses.regression as _optax_regression
 from ml_switcheroo_compiler.core.tensor import TensorConfig as _CompilerTensorConfig
 from ml_switcheroo_compiler.tracing.state import global_tracing_state
 from ml_switcheroo_compiler.tracing.tracer import ProxyTensor as _ProxyTensor
 from ml_switcheroo_ir import DType, Err, LogicalNode, NonEmpty, TensorSpec
 from zero_jax._types import PyTree as JaxPyTree
 from zero_jax.api.ad import CustomJVPWrapper, CustomVJPWrapper
-from zero_optax._types import ArrayLike as _OptaxArrayLike
-from zero_optax._types import DTypeLike as _OptaxDTypeLike
 
 from zero_chex._algebra.errors import (
     ChexifyBatchDomainFault,
@@ -64,6 +60,7 @@ from zero_chex._src.asserts_internal import (
 )
 from zero_chex._src.tree_util import _CUSTOM_PYTREE_NODES, tree_flatten, tree_leaves, tree_unflatten
 from zero_chex.types import (
+    ArrayMetadataDescriptorProtocol,
     ArrayProtocol,
     ChexifyChecks,
     CompilerDType,
@@ -72,13 +69,13 @@ from zero_chex.types import (
     JaxNdarray,
     LeafValue,
     MappableDataclassProtocol,
+    MetadataArrayProtocol,
     NamedTuplePyTreeProtocol,
+    NestedToListArrayProtocol,
     Numeric,
     PyTree,
     Scalar,
     ShapeOnlyProtocol,
-    SharedMemoryArray,
-    SharedMemoryArrayMetadata,
     StateMappingProtocol,
     VariableLeafProtocol,
     ZeroArray,
@@ -831,14 +828,16 @@ def _abstract_leaf_signature(item: PyTree, is_static: bool = False) -> str:
         return f"static:{type(item).__name__}:{item!r}"
     if isinstance(item, VariableLeafProtocol):
         return f"var:{type(item).__name__}:{_abstract_leaf_signature(item.value, is_static=False)}"
-    if isinstance(item, SharedMemoryArray):
-        return f"shm:{tuple(item.metadata.shape)}:{item.metadata.dtype}"
-    if isinstance(item, SharedMemoryArrayMetadata):
-        return f"shm_meta:{tuple(item.shape)}:{item.dtype}"
     if isinstance(item, TensorSpec):
         return f"spec:{item.static_shape}:{_normalize_dtype(item.dtype)}"
     if isinstance(item, LogicalNode):
         return f"node:{item.op_type}:{item.shape_metadata}:{item.dtype}"
+    if isinstance(item, MetadataArrayProtocol) and isinstance(item.metadata, ArrayMetadataDescriptorProtocol):
+        return f"shm:{tuple(item.metadata.shape)}:{item.metadata.dtype}"
+    if isinstance(item, ArrayMetadataDescriptorProtocol) and not isinstance(
+        item, (CompilerTensor, JaxNdarray, ArrayProtocol, NestedToListArrayProtocol)
+    ):
+        return f"shm_meta:{tuple(item.shape)}:{item.dtype}"
     if isinstance(item, (CompilerTensor, JaxNdarray, ArrayProtocol)):
         return f"arr:{_get_shape(item)}:{_normalize_dtype(_get_type(item))}"
     if isinstance(item, ShapeOnlyProtocol) and _has_valid_shape_tuple(item):
@@ -1050,8 +1049,9 @@ def _is_pytree_result(val: R) -> TypeGuard[PyTree]:
                 TensorSpec,
                 LogicalNode,
                 VariableLeafProtocol,
-                SharedMemoryArray,
-                SharedMemoryArrayMetadata,
+                NestedToListArrayProtocol,
+                MetadataArrayProtocol,
+                ArrayMetadataDescriptorProtocol,
                 MappableDataclassProtocol,
                 NamedTuplePyTreeProtocol,
                 StateMappingProtocol,
@@ -1649,25 +1649,6 @@ def _compute_autodiff_nth_derivative(
             grad_list = _pytree_to_float_list(g_tuple[arg_idx])
             return grad_list[elem_idx]
 
-        orig_asarray = _optax_tree.asarray
-
-        def _traced_optax_asarray(
-            val: _OptaxArrayLike,
-            dtype: _OptaxDTypeLike = None,
-        ) -> CompilerTensor:
-            """Preserve JaxNdarray._tensor during zero_jax autodiff tracing in zero_optax.
-
-            Args:
-                val: Input array-like value.
-                dtype: Optional target dtype.
-
-            Returns:
-                Underlying CompilerTensor preserving ProxyTensor tracing nodes.
-            """
-            if isinstance(val, JaxNdarray):
-                return val._tensor
-            return orig_asarray(val, dtype=dtype)
-
         def _jax_f(
             *j_args: JaxPyTree,
             **j_kwargs: JaxPyTree,
@@ -1687,20 +1668,16 @@ def _compute_autodiff_nth_derivative(
             assert isinstance(out, (JaxNdarray, CompilerTensor, float, int))
             return _unwrap_traced_root_sum(out)
 
-        with (
-            unittest.mock.patch.object(_optax_tree, "asarray", new=_traced_optax_asarray),
-            unittest.mock.patch.object(_optax_regression, "asarray", new=_traced_optax_asarray),
-        ):
-            if isinstance(f, CustomJVPWrapper):
-                unit_tangents = _build_unit_tangent_args(jax_args, arg_idx, elem_idx)
-                _, jvp_tangent = zero_jax.jvp(_jax_f, tuple(jax_args), unit_tangents)
-                return sum(_pytree_to_float_list(jvp_tangent))
-            grad_fn = zero_jax.grad(_jax_f, argnums=arg_idx)
-            grad_out = grad_fn(*jax_args)
+        if isinstance(f, CustomJVPWrapper):
             unit_tangents = _build_unit_tangent_args(jax_args, arg_idx, elem_idx)
-            _, _ = zero_jax.jvp(_jax_f, tuple(jax_args), unit_tangents)
-            grad_list = _pytree_to_float_list(grad_out)
-            return grad_list[elem_idx]
+            _, jvp_tangent = zero_jax.jvp(_jax_f, tuple(jax_args), unit_tangents)
+            return sum(_pytree_to_float_list(jvp_tangent))
+        grad_fn = zero_jax.grad(_jax_f, argnums=arg_idx)
+        grad_out = grad_fn(*jax_args)
+        unit_tangents = _build_unit_tangent_args(jax_args, arg_idx, elem_idx)
+        _, _ = zero_jax.jvp(_jax_f, tuple(jax_args), unit_tangents)
+        grad_list = _pytree_to_float_list(grad_out)
+        return grad_list[elem_idx]
 
     jet_args: list[PyTree] = [
         _rebuild_pytree_with_jets(a, seeded_elem_idx=(elem_idx if idx == arg_idx else None), order=order)

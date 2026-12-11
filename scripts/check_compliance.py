@@ -13,10 +13,6 @@ sys.path.extend(
     for rel_path in (
         "src",
         "../zero-jax/src",
-        "../zero-flax/src",
-        "../zero-grain/src",
-        "../zero-optax/src",
-        "../zero-orbax/src",
     )
 )
 

@@ -15,10 +15,6 @@ ALLOWED_3RD_PARTY_SRC: frozenset[str] = frozenset(
         "ml_switcheroo_compiler",
         "zero_chex",
         "zero_jax",
-        "zero_flax",
-        "zero_grain",
-        "zero_optax",
-        "zero_orbax",
     }
 )
 ALLOWED_3RD_PARTY_TESTS: frozenset[str] = ALLOWED_3RD_PARTY_SRC | frozenset(

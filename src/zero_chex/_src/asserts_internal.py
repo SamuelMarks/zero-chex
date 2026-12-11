@@ -26,6 +26,7 @@ from zero_chex._algebra.identifiers import (
 )
 from zero_chex.types import (
     ArrayDType,
+    ArrayMetadataDescriptorProtocol,
     ArrayProtocol,
     CompilerTensor,
     DictKey,
@@ -33,14 +34,13 @@ from zero_chex.types import (
     DTypeLikeProtocol,
     EllipsisType,
     JaxNdarray,
-    MaskedNode,
+    MetadataArrayProtocol,
     NamedTuplePyTreeProtocol,
     NestedScalarSequence,
+    NestedToListArrayProtocol,
     PyTree,
     Scalar,
-    SerializedArray,
     ShapeOnlyProtocol,
-    SharedMemoryArray,
     TDimMatcher,
     ToListProtocol,
     TShapeMatcher,
@@ -428,16 +428,16 @@ def extract_flat_scalars(leaf: PyTree) -> list[Scalar]:
             return [raw_ct]
         assert isinstance(raw_ct, list)
         return _flatten_nested_scalars(raw_ct)
-    if isinstance(leaf, (JaxNdarray, SerializedArray)):
+    if isinstance(leaf, ToListProtocol):
+        return list(leaf.to_list())
+    if isinstance(leaf, (JaxNdarray, NestedToListArrayProtocol)):
         raw_list = leaf.tolist()
         if isinstance(raw_list, (int, float, complex, bool)):
             return [raw_list]
-        assert isinstance(raw_list, list)
+        assert isinstance(raw_list, Sequence)
         return _flatten_nested_scalars(raw_list)
     if isinstance(leaf, (int, float, complex, bool)):
         return [leaf]
-    if isinstance(leaf, ToListProtocol):
-        return list(leaf.to_list())
     return []
 
 
@@ -470,16 +470,16 @@ def get_leaf_shape(x: PyTree) -> tuple[int, ...]:
     """
     if isinstance(x, VariableLeafProtocol):
         return get_leaf_shape(x.value)
-    if isinstance(x, SharedMemoryArray):
+    if isinstance(x, MetadataArrayProtocol) and isinstance(x.metadata, ArrayMetadataDescriptorProtocol):
         return tuple(x.metadata.shape)
     if isinstance(x, TensorSpec):
         return x.static_shape
-    if isinstance(x, (ArrayProtocol, SerializedArray)):
+    if isinstance(x, (ArrayProtocol, NestedToListArrayProtocol, ArrayMetadataDescriptorProtocol)):
         return tuple(x.shape)
     if isinstance(x, ShapeOnlyProtocol) and has_valid_shape_tuple(x):
         raw_s = x.shape
         return raw_s.static_shape if isinstance(raw_s, TensorShape) else tuple(int(d) for d in raw_s)
-    if isinstance(x, (list, tuple)) and not isinstance(x, (NamedTuplePyTreeProtocol, MaskedNode)):
+    if isinstance(x, (list, tuple)) and not isinstance(x, NamedTuplePyTreeProtocol):
         if not x:
             return (0,)
         first_sub = get_leaf_shape(x[0])
@@ -550,11 +550,11 @@ def get_leaf_type(x: PyTree) -> ArrayDType:
     """
     if isinstance(x, VariableLeafProtocol):
         return get_leaf_type(x.value)
-    if isinstance(x, SharedMemoryArray):
-        return str(x.metadata.dtype) if x.metadata.dtype is not None else "float32"
+    if isinstance(x, MetadataArrayProtocol) and isinstance(x.metadata, ArrayMetadataDescriptorProtocol):
+        return x.metadata.dtype
     if isinstance(x, TensorSpec):
         return x.dtype
-    if isinstance(x, (ArrayProtocol, SerializedArray, DTypeAttrProtocol)):
+    if isinstance(x, (ArrayProtocol, NestedToListArrayProtocol, DTypeAttrProtocol)):
         return x.dtype
     if isinstance(x, (int, float, complex, bool)):
         return type(x)

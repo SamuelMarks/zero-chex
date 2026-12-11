@@ -354,42 +354,132 @@ def test_variants_and_testcase() -> None:
     with pytest.raises(TypeError, match="must be a bool"):
         variants(with_jit=1)
 
-    # Cross-ecosystem @variants with nnx.Module, nnx.State, and zero_optax.OptState
-    import zero_flax.nnx as nnx
-    import zero_optax
+    # Structural @variants test with StateMappingProtocol, VariableLeafProtocol, and NamedTuplePyTreeProtocol
+    from collections.abc import Iterable, Iterator, Mapping
+    from typing import NamedTuple
+
+    from ml_switcheroo_compiler.core.tensor import Tensor as CompilerTensor
+    from ml_switcheroo_compiler.core.tensor import as_tensor_obj
+
+    from zero_chex.types import DictKey, PyTree, VariableLeafProtocol
+
+    class _VarStub:
+        """Structural VariableLeafProtocol stub for @variants device placement."""
+
+        def __init__(self, value: PyTree) -> None:
+            """Initialize variable stub.
+
+            Args:
+                value: Inner PyTree leaf value.
+            """
+            self._value = value
+
+        @property
+        def value(self) -> PyTree:
+            """Return inner value."""
+            return self._value
+
+        def copy(self) -> VariableLeafProtocol:
+            """Return shallow copy."""
+            return _VarStub(self._value)
+
+        def replace(self, value: PyTree | None = None) -> VariableLeafProtocol:
+            """Return updated variable stub.
+
+            Args:
+                value: Optional replacement value.
+
+            Returns:
+                New _VarStub instance.
+            """
+            return _VarStub(self._value if value is None else value)
+
+    class _StateMapStub:
+        """Structural StateMappingProtocol stub for @variants PyTree traversal."""
+
+        def __init__(self, mapping: Mapping[str, PyTree] | None = None) -> None:
+            """Initialize state mapping stub.
+
+            Args:
+                mapping: Optional key-to-PyTree dictionary.
+            """
+            self._data: dict[str, PyTree] = dict(mapping) if mapping is not None else {}
+
+        def keys(self) -> Iterable[DictKey]:
+            """Return mapping keys."""
+            return tuple(self._data.keys())
+
+        def __getitem__(self, key: DictKey) -> PyTree:
+            """Lookup child PyTree by key.
+
+            Args:
+                key: Mapping key.
+
+            Returns:
+                Child PyTree.
+            """
+            return self._data[str(key)]
+
+        def __len__(self) -> int:
+            """Return mapping entry count."""
+            return len(self._data)
+
+        def __iter__(self) -> Iterator[DictKey]:
+            """Iterate over mapping keys."""
+            return iter(tuple(self._data.keys()))
+
+    class _OptTupleStub(NamedTuple):
+        """NamedTuplePyTreeProtocol container for @variants traversal."""
+
+        step: CompilerTensor
+        mu: dict[str, jnp.ndarray]
 
     class EcosystemVariantTest(TestCase):
-        """TestCase verifying @variants with Flax nnx.Module/State and Optax OptState."""
+        """TestCase verifying @variants with StateMappingProtocol, VariableLeafProtocol, and NamedTuple."""
 
         @variants(with_jit=True, without_jit=True, with_pmap=True, with_device=True)
         def run_ecosystem(self) -> jnp.ndarray:
-            """Execute nnx.Linear module, State transfer, and Optax update across all 4 variants."""
-            lin = nnx.Linear(2, 2, rngs=nnx.Rngs(0))
-            _, state = nnx.split(lin)
-            opt = zero_optax.adam(1e-2)
-            params = {"w": jnp.array([1.0, 2.0])}
-            opt_state = opt.init(params)
+            """Execute affine forward and structural state transfer across all 4 variants."""
+            w_arr = jnp.array([[0.5, -0.5], [1.0, 0.25]])
+            step_ct = as_tensor_obj(1)
+            mu_arr = jnp.array([1.0, 2.0])
+            assert isinstance(w_arr, jnp.ndarray) and isinstance(mu_arr, jnp.ndarray)
+            state = _StateMapStub({"kernel": _VarStub(w_arr)})
+            opt_state = _OptTupleStub(step=step_ct, mu={"w": mu_arr})
 
-            def _step(
-                x: jnp.ndarray,
-                st: nnx.State,
-                ost: zero_optax.OptState,
-            ) -> tuple[jnp.ndarray, nnx.State, zero_optax.OptState]:
-                """Run module forward and return state and optimizer state.
+            def _linear_fn(x: jnp.ndarray) -> jnp.ndarray:
+                """Compute affine product x @ w_arr.
 
                 Args:
                     x: Input JaxNdarray.
-                    st: Flax nnx.State.
-                    ost: Optax OptState.
+
+                Returns:
+                    Output JaxNdarray.
+                """
+                res = jnp.matmul(x, w_arr)
+                assert isinstance(res, jnp.ndarray)
+                return res
+
+            def _step(
+                x: jnp.ndarray,
+                st: _StateMapStub,
+                ost: _OptTupleStub,
+            ) -> tuple[jnp.ndarray, _StateMapStub, _OptTupleStub]:
+                """Run affine forward and return structural state and NamedTuple state.
+
+                Args:
+                    x: Input JaxNdarray.
+                    st: Structural state mapping.
+                    ost: Structural NamedTuple state.
 
                 Returns:
                     Tuple of (output, state, opt_state).
                 """
-                return lin(x), st, ost
+                return _linear_fn(x), st, ost
 
             x_in = jnp.array([[1.0, 2.0]])
             assert isinstance(x_in, jnp.ndarray)
-            wrapped_mod = self.variant(lin)
+            wrapped_mod = self.variant(_linear_fn)
             _ = wrapped_mod(x_in)
             wrapped_step = self.variant(_step)
             out, _, _ = wrapped_step(x_in, state, opt_state)

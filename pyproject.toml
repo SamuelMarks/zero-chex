@@ -7,7 +7,7 @@ name = "zero_chex"
 version = "0.1.90"
 description = "A zero-dependency compliance-focused implementation of chex"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 dynamic = ["dependencies", "optional-dependencies"]
 
 [tool.hatch.metadata]
@@ -24,7 +24,7 @@ test = ["requirements-test.txt"]
 packages = ["src/zero_chex"]
 
 [tool.ruff]
-target-version = "py39"
+target-version = "py310"
 line-length = 120
 
 [tool.ruff.lint]
@@ -47,6 +47,9 @@ select = [
 ]
 ignore = ["UP007"]
 
+[tool.ruff.lint.per-file-ignores]
+"src/zero_chex/utils.py" = ["E741"]
+
 [tool.ruff.lint.pydocstyle]
 convention = "google"
 
@@ -59,8 +62,6 @@ mypy_path = [
     "../zero-grain/src",
     "../zero-optax/src",
     "../zero-orbax/src",
-    "../ml-switcheroo-ir/src",
-    "../ml-switcheroo-compiler/src",
 ]
 files = ["src", "tests", "scripts"]
 plugins = ["pydantic.mypy"]
@@ -84,12 +85,24 @@ enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
 disable_error_code = ["override"]
 
 [[tool.mypy.overrides]]
-module = ["pytest", "ml_ecosystem_snapshots", "ml_ecosystem_snapshots.*", "ml_switcheroo_compiler.*"]
+module = ["zero_chex._algebra", "zero_chex._algebra.*", "scripts", "scripts.*"]
+enable_error_code = ["override", "ignore-without-code", "redundant-expr", "truthy-bool"]
+
+[[tool.mypy.overrides]]
+module = ["pytest", "ml_ecosystem_snapshots", "ml_ecosystem_snapshots.*", "ml_switcheroo_compiler", "ml_switcheroo_compiler.*"]
 ignore_missing_imports = true
 follow_imports = "skip"
 
 [[tool.mypy.overrides]]
-module = ["ml_switcheroo_ir.*"]
+module = [
+    "ml_switcheroo_ir",
+    "ml_switcheroo_ir.*",
+    "ml_switcheroo_compiler.contracts",
+    "ml_switcheroo_compiler.contracts.*",
+    "ml_switcheroo_compiler.core.device",
+    "ml_switcheroo_compiler.core.dtype",
+    "ml_switcheroo_compiler.core.errors",
+]
 follow_imports = "silent"
 disallow_any_explicit = false
 
@@ -121,8 +134,6 @@ source = ["src/zero_chex", "scripts"]
 fail_under = 100
 show_missing = true
 exclude_also = [
-    "if TYPE_CHECKING:",
-    "if typing.TYPE_CHECKING:",
     "if __name__ == .__main__.:",
     "@abstractmethod",
     '\.\.\.',
@@ -141,18 +152,8 @@ ignore-nested-classes = false
 ignore-setters = false
 ignore-overloaded-functions = true
 fail-under = 100
-exclude = ["setup.py", "docs", "build", "dist"]
+exclude = ["setup.py", "docs", "build", "dist", ".venv", ".git"]
 
 [tool.pytest.ini_options]
-pythonpath = [
-    ".",
-    "src",
-    "../zero-jax/src",
-    "../zero-flax/src",
-    "../zero-grain/src",
-    "../zero-optax/src",
-    "../zero-orbax/src",
-    "../ml-switcheroo-ir/src",
-    "../ml-switcheroo-compiler/src",
-]
+pythonpath = [".", "src"]
 addopts = "--cov=src/zero_chex --cov=scripts --cov-branch --cov-report=term-missing --cov-fail-under=100"

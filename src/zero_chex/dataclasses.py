@@ -6,9 +6,9 @@ import collections.abc
 import dataclasses
 import functools
 from collections.abc import Callable, Iterator, Sequence
-from typing import Protocol, TypeVar, overload
+from typing import Protocol, TypeGuard, TypeVar, overload
 
-from typing_extensions import TypeGuard, dataclass_transform
+from typing_extensions import dataclass_transform
 
 from zero_chex._src.tree_util import CustomDataclassType, register_custom_pytree_node
 from zero_chex.types import DataclassInstanceProtocol, MappableDataclassProtocol, PyTree
@@ -53,13 +53,16 @@ def _get_field_values(instance: MappableDataclassProtocol | DataclassInstancePro
     Returns:
         Ordered tuple of field values corresponding to declared dataclass fields.
     """
+    import operator
+
     assert isinstance(instance, DataclassInstanceProtocol)
-    inst_dict = vars(instance)
     values: list[PyTree] = []
     for f in dataclasses.fields(instance):
-        if f.name in inst_dict:
-            val: PyTree = inst_dict[f.name]
+        try:
+            val: PyTree = operator.attrgetter(f.name)(instance)
             values.append(val)
+        except AttributeError:
+            pass
     return tuple(values)
 
 
@@ -72,13 +75,13 @@ def _extract_dataclass_fields(instance: MappableDataclassProtocol | DataclassIns
     Returns:
         Dictionary mapping each declared dataclass field name to its current value.
     """
-    return dict(zip(_get_field_names(instance), _get_field_values(instance)))
+    return dict(zip(_get_field_names(instance), _get_field_values(instance), strict=False))
 
 
 class MappableDataclassMixin(collections.abc.Mapping[str, PyTree]):
     """Mixin class providing dictionary-like Mapping behavior and MappableDataclassProtocol."""
 
-    def __chex_mappable_fields__(self) -> tuple[str, ...]:
+    def chex_mappable_fields(self) -> tuple[str, ...]:
         """Return the ordered tuple of declared dataclass field names.
 
         Returns:
@@ -86,7 +89,7 @@ class MappableDataclassMixin(collections.abc.Mapping[str, PyTree]):
         """
         return _get_field_names(self)
 
-    def __chex_field_values__(self) -> tuple[PyTree, ...]:
+    def chex_field_values(self) -> tuple[PyTree, ...]:
         """Return the ordered tuple of current dataclass field values.
 
         Returns:
@@ -101,7 +104,7 @@ class MappableDataclassMixin(collections.abc.Mapping[str, PyTree]):
         Returns:
             Tuple of field name strings.
         """
-        return self.__chex_mappable_fields__()
+        return self.chex_mappable_fields()
 
     def _asdict(self) -> dict[str, PyTree]:
         """Return an ordered mapping of dataclass field names to their current values.
@@ -109,7 +112,7 @@ class MappableDataclassMixin(collections.abc.Mapping[str, PyTree]):
         Returns:
             Dictionary mapping field names to field values.
         """
-        return dict(zip(self.__chex_mappable_fields__(), self.__chex_field_values__()))
+        return dict(zip(self.chex_mappable_fields(), self.chex_field_values(), strict=False))
 
     @classmethod
     def _make(cls: type[T], iterable: Sequence[PyTree]) -> T:
@@ -123,7 +126,7 @@ class MappableDataclassMixin(collections.abc.Mapping[str, PyTree]):
         """
         assert dataclasses.is_dataclass(cls)
         field_names = tuple(f.name for f in dataclasses.fields(cls))
-        kwargs = dict(zip(field_names, iterable))
+        kwargs = dict(zip(field_names, iterable, strict=False))
         return cls(**kwargs)
 
     def __getitem__(self, key: str) -> PyTree:
@@ -138,7 +141,7 @@ class MappableDataclassMixin(collections.abc.Mapping[str, PyTree]):
         Raises:
             KeyError: If key is not a valid field name.
         """
-        field_map = dict(zip(self.__chex_mappable_fields__(), self.__chex_field_values__()))
+        field_map = dict(zip(self.chex_mappable_fields(), self.chex_field_values(), strict=False))
         if key not in field_map:
             raise KeyError(key)
         return field_map[key]
@@ -149,7 +152,7 @@ class MappableDataclassMixin(collections.abc.Mapping[str, PyTree]):
         Returns:
             An iterator of field name strings.
         """
-        return iter(self.__chex_mappable_fields__())
+        return iter(self.chex_mappable_fields())
 
     def __len__(self) -> int:
         """Return the number of declared fields in the dataclass.
@@ -157,7 +160,7 @@ class MappableDataclassMixin(collections.abc.Mapping[str, PyTree]):
         Returns:
             Integer count of dataclass fields.
         """
-        return len(self.__chex_mappable_fields__())
+        return len(self.chex_mappable_fields())
 
     def replace(self: T, **changes: PyTree) -> T:
         """Return a new dataclass instance with specified fields updated.
@@ -186,7 +189,7 @@ class MappableDataclassMixin(collections.abc.Mapping[str, PyTree]):
         Returns:
             Tuple of (field_values, field_names).
         """
-        return self.__chex_field_values__(), self.__chex_mappable_fields__()
+        return self.chex_field_values(), self.chex_mappable_fields()
 
     @classmethod
     def from_tuple(cls: type[T], args: tuple[tuple[PyTree, ...], tuple[str, ...]]) -> T:
@@ -199,7 +202,7 @@ class MappableDataclassMixin(collections.abc.Mapping[str, PyTree]):
             Reconstructed dataclass instance.
         """
         values, keys = args
-        kwargs = dict(zip(keys, values))
+        kwargs = dict(zip(keys, values, strict=False))
         return cls(**kwargs)
 
 
@@ -287,7 +290,7 @@ def _register_dataclass_pytree(dc_cls: type[T]) -> None:
         Returns:
             New dataclass instance.
         """
-        kwargs = dict(zip(aux_data, children))
+        kwargs = dict(zip(aux_data, children, strict=False))
         inst = functools.partial(dc_cls, **kwargs)()
         assert isinstance(inst, (MappableDataclassProtocol, DataclassInstanceProtocol))
         return inst

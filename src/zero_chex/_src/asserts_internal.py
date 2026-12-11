@@ -7,13 +7,23 @@ import math
 import re
 import threading
 from collections.abc import Callable, Sequence
-from typing import Generic, NoReturn, TypeVar
+from typing import Generic, NoReturn, ParamSpec, TypeVar
 
 import zero_jax
 from ml_switcheroo_compiler.core.dtype import DType as CompilerDType
-from ml_switcheroo_ir import DType, TensorShape, TensorSpec
-from typing_extensions import ParamSpec
+from ml_switcheroo_ir import DType, Err, Ok, Result, TensorShape, TensorSpec
 
+from zero_chex._algebra.errors import (
+    DevicePlacementDomainFault,
+    ZeroChexDomainError,
+    format_chex_boundary_message,
+    raise_chex_boundary,
+)
+from zero_chex._algebra.identifiers import (
+    PlatformName,
+    parse_platform_name,
+    validate_positive_device_count,
+)
 from zero_chex.types import (
     ArrayDType,
     ArrayProtocol,
@@ -163,9 +173,7 @@ def set_n_cpu_devices(n: int | None = None) -> None:
     Raises:
         ValueError: If n is provided and is less than 1.
     """
-    if n is not None and n < 1:
-        raise ValueError(f"Number of CPU devices must be >= 1, got {n}.")
-    resolved = n if n is not None else 1
+    resolved = 1 if n is None else int(raise_chex_boundary(validate_positive_device_count(n)))
     RUNTIME_STATE.n_cpu_devices = resolved
     zero_jax.set_host_device_count(resolved)
 
@@ -182,13 +190,41 @@ def get_num_devices_available(platform: str) -> int:
     Raises:
         ValueError: If platform is not one of 'cpu', 'gpu', or 'tpu'.
     """
-    if platform == "cpu":
+    parsed = str(raise_chex_boundary(parse_platform_name(platform, label="device type")))
+    if parsed == "cpu":
         return RUNTIME_STATE.n_cpu_devices
-    if platform == "gpu":
+    if parsed == "gpu":
         return RUNTIME_STATE.n_gpu_devices
-    if platform == "tpu":
-        return RUNTIME_STATE.n_tpu_devices
-    raise ValueError(f"Unknown device type: {platform}")
+    return RUNTIME_STATE.n_tpu_devices
+
+
+def check_backend_permitted_result(
+    backend: str | None,
+    default_platform: str,
+) -> Result[ZeroChexDomainError, PlatformName]:
+    """Purely validate that a target backend/platform is permitted under active restrict_backends.
+
+    Args:
+        backend: Explicit backend name or None.
+        default_platform: Fallback platform name if backend is None.
+
+    Returns:
+        ``Ok(PlatformName)`` when permitted, or ``Err(DevicePlacementDomainFault)``.
+    """
+    raw_target = backend if backend is not None else default_platform
+    plat_res = parse_platform_name(raw_target, label="backend")
+    if isinstance(plat_res, Err):
+        return plat_res
+    target = str(plat_res.value)
+    if RUNTIME_STATE.forbidden_backends is not None and target in RUNTIME_STATE.forbidden_backends:
+        return Err(DevicePlacementDomainFault(detail=f"Backend {target!r} is forbidden by restrict_backends."))
+    if RUNTIME_STATE.allowed_backends is not None and target not in RUNTIME_STATE.allowed_backends:
+        return Err(
+            DevicePlacementDomainFault(
+                detail=f"Backend {target!r} is not in allowed backends {RUNTIME_STATE.allowed_backends!r}."
+            )
+        )
+    return Ok(plat_res.value)
 
 
 def check_backend_permitted(backend: str | None, default_platform: str) -> None:
@@ -202,13 +238,7 @@ def check_backend_permitted(backend: str | None, default_platform: str) -> None:
         ValueError: If backend is not a recognized platform ('cpu', 'gpu', 'tpu').
         AssertionError: If the target backend is forbidden or excluded by restrict_backends.
     """
-    target = backend if backend is not None else default_platform
-    if target not in ("cpu", "gpu", "tpu"):
-        raise ValueError(f"Unknown backend: {target}")
-    if RUNTIME_STATE.forbidden_backends is not None and target in RUNTIME_STATE.forbidden_backends:
-        raise AssertionError(f"Backend {target!r} is forbidden by restrict_backends.")
-    if RUNTIME_STATE.allowed_backends is not None and target not in RUNTIME_STATE.allowed_backends:
-        raise AssertionError(f"Backend {target!r} is not in allowed backends {RUNTIME_STATE.allowed_backends!r}.")
+    raise_chex_boundary(check_backend_permitted_result(backend, default_platform))
 
 
 def num_devices_available(devtype: str, backend: str | None = None) -> int:
@@ -246,17 +276,12 @@ def raise_chex_error(
     Raises:
         Exception: An instance of exception_type with the formatted message.
     """
-    if custom_message is not None:
-        formatted_custom = (
-            custom_message.format(*custom_message_format_vars) if custom_message_format_vars else custom_message
-        )
-        final_msg = (
-            f"{default_msg} [{formatted_custom}]"
-            if include_default_message
-            else f"[Chex] Assertion failed: {formatted_custom}"
-        )
-    else:
-        final_msg = default_msg
+    final_msg = format_chex_boundary_message(
+        default_msg,
+        custom_message=custom_message,
+        custom_message_format_vars=custom_message_format_vars,
+        include_default_message=include_default_message,
+    )
     raise exception_type(final_msg)
 
 
@@ -398,12 +423,11 @@ def extract_flat_scalars(leaf: PyTree) -> list[Scalar]:
     if isinstance(leaf, VariableLeafProtocol):
         return extract_flat_scalars(leaf.value)
     if isinstance(leaf, CompilerTensor):
-        if leaf.ndim == 0:
-            return [leaf.item()]
-        out: list[Scalar] = []
-        for sub_tensor in leaf:
-            out.extend(extract_flat_scalars(sub_tensor))
-        return out
+        raw_ct = leaf.to_backend_array().tolist()
+        if isinstance(raw_ct, (int, float, complex, bool)):
+            return [raw_ct]
+        assert isinstance(raw_ct, list)
+        return _flatten_nested_scalars(raw_ct)
     if isinstance(leaf, (JaxNdarray, SerializedArray)):
         raw_list = leaf.tolist()
         if isinstance(raw_list, (int, float, complex, bool)):
@@ -582,6 +606,7 @@ __all__ = [
     "VALID_DTYPE_NAMES",
     "are_asserts_enabled",
     "check_backend_permitted",
+    "check_backend_permitted_result",
     "chex_assertion",
     "clear_trace_counter",
     "disable_asserts",

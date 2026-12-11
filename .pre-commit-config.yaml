@@ -3,71 +3,92 @@ repos:
     hooks:
       - id: check-deps
         name: Check 3rd-party dependencies, typing, and docstrings
-        entry: python3 scripts/check_3rdparty_deps.py
+        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" exec python3 scripts/check_3rdparty_deps.py "$@"' --
         language: system
         types: [python]
         files: ^(src|tests|scripts)/
         pass_filenames: true
 
+      - id: lint-typing
+        name: Strict Typing & Anti-Reflection AST Linter
+        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" exec python3 scripts/lint_typing.py'
+        language: system
+        types: [python]
+        pass_filenames: false
+
+      - id: check-docstrings
+        name: AST 100% Docstring & Arg Coverage Check
+        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" exec python3 scripts/check_docstrings.py'
+        language: system
+        types: [python]
+        pass_filenames: false
+
       - id: ruff-format
         name: Ruff Format
-        entry: ruff format .
+        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" exec ruff format .'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: ruff-check
         name: Ruff Check (Fix)
-        entry: ruff check --fix .
+        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" exec ruff check --fix .'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: mypy-check
         name: Mypy Strict Type Check
-        entry: env PYTHONPATH=src:../ml-switcheroo-ir/src:../ml-switcheroo-compiler/src:../ml-ecosystem-snapshots/src:../zero-jax/src:../zero-flax/src:../zero-grain/src:../zero-optax/src:../zero-orbax/src python3 -m mypy src tests scripts
+        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" PYTHONPATH=.:src exec python3 -m mypy --config-file pyproject.toml src tests scripts'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: interrogate-check
         name: Interrogate 100% Doc Coverage
-        entry: python3 -m interrogate -v --fail-under=100 src tests scripts
+        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" exec python3 -m interrogate -v --fail-under=100 src tests scripts'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: pytest-coverage
-        name: Run Pytest Coverage
-        entry: env PYTHONPATH=src:../ml-switcheroo-ir/src:../ml-switcheroo-compiler/src:../ml-ecosystem-snapshots/src:../zero-jax/src:../zero-flax/src:../zero-grain/src:../zero-optax/src:../zero-orbax/src python3 -m pytest --cov=src --cov-branch --cov-report=term-missing --cov-fail-under=100
+        name: Run Pytest Coverage (100% Line & Branch)
+        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" PYTHONPATH=.:src exec python3 -m pytest --cov=src/zero_chex --cov=scripts --cov-branch --cov-report=term-missing --cov-report=json --cov-fail-under=100'
+        language: system
+        types: [python]
+        pass_filenames: false
+
+      - id: check-function-coverage
+        name: Check 100% AST Function Coverage
+        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" PYTHONPATH=.:src exec python3 scripts/check_function_coverage.py coverage.json src/zero_chex scripts'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: update-badges
         name: Update Coverage Shields
-        entry: python3 scripts/update_badges.py
+        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" exec python3 scripts/update_badges.py'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: check-api-compliance
         name: Check API Conformance
-        entry: env PYTHONPATH=src:../ml-switcheroo-ir/src:../ml-switcheroo-compiler/src:../ml-ecosystem-snapshots/src:../zero-jax/src:../zero-flax/src:../zero-grain/src:../zero-optax/src:../zero-orbax/src python3 scripts/check_compliance.py
+        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" PYTHONPATH=.:src exec python3 scripts/check_compliance.py'
         language: system
-        files: ^(CHEX_TODO\.md|SEMANTIC_PLAN\.md|TODO_PLAN\.md|src/.*\.py|scripts/check_compliance\.py)$
+        files: ^(CHEX_TODO\.md|SEMANTIC_PLAN\.md|src/.*\.py|scripts/check_compliance\.py)$
         pass_filenames: false
 
       - id: check-api-parity
         name: Check API Parity against Snapshot
-        entry: env PYTHONPATH=src:../ml-switcheroo-ir/src:../ml-switcheroo-compiler/src:../ml-ecosystem-snapshots/src:../zero-jax/src:../zero-flax/src:../zero-grain/src:../zero-optax/src:../zero-orbax/src python3 scripts/check_api_parity.py
+        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" PYTHONPATH=.:src exec python3 scripts/check_api_parity.py'
         language: system
         files: ^(src/.*\.py|chex_api_snapshot\.json|scripts/check_api_parity\.py)$
         pass_filenames: false
 
       - id: check-test-parity
         name: Check Test Coverage against Snapshot
-        entry: env PYTHONPATH=src:../ml-switcheroo-ir/src:../ml-switcheroo-compiler/src:../ml-ecosystem-snapshots/src:../zero-jax/src:../zero-flax/src:../zero-grain/src:../zero-optax/src:../zero-orbax/src python3 scripts/check_test_parity.py
+        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" PYTHONPATH=.:src exec python3 scripts/check_test_parity.py'
         language: system
         files: ^(src/.*\.py|tests/.*\.py|chex_api_snapshot\.json|scripts/check_test_parity\.py)$
         pass_filenames: false

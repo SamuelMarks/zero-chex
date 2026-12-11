@@ -13,9 +13,6 @@ ALLOWED_3RD_PARTY_SRC: frozenset[str] = frozenset(
         "typing_extensions",
         "ml_switcheroo_ir",
         "ml_switcheroo_compiler",
-        "ml_ecosystem_snapshots",
-        "pydantic",
-        "cdd",
         "zero_chex",
         "zero_jax",
         "zero_flax",
@@ -24,9 +21,45 @@ ALLOWED_3RD_PARTY_SRC: frozenset[str] = frozenset(
         "zero_orbax",
     }
 )
-ALLOWED_3RD_PARTY_TESTS: frozenset[str] = ALLOWED_3RD_PARTY_SRC | frozenset({"pytest", "scripts"})
-BANNED_CALL_NAMES: frozenset[str] = frozenset({"cast", "getattr", "setattr", "hasattr", "delattr"})
-BANNED_DUNDER_ATTRS: frozenset[str] = frozenset({"__dict__", "__class__", "__bases__", "__mro__", "__subclasses__"})
+ALLOWED_3RD_PARTY_TESTS: frozenset[str] = ALLOWED_3RD_PARTY_SRC | frozenset(
+    {
+        "ml_ecosystem_snapshots",
+        "pydantic",
+        "pytest",
+        "scripts",
+    }
+)
+BANNED_CALL_NAMES: frozenset[str] = frozenset(
+    {
+        "cast",
+        "getattr",
+        "setattr",
+        "hasattr",
+        "delattr",
+        "vars",
+        "dir",
+        "eval",
+        "exec",
+        "globals",
+        "locals",
+    }
+)
+BANNED_DUNDER_ATTRS: frozenset[str] = frozenset(
+    {
+        "__dict__",
+        "__class__",
+        "__bases__",
+        "__mro__",
+        "__subclasses__",
+        "__array__",
+        "__jax_array__",
+        "__add__",
+        "__sub__",
+        "__mul__",
+        "__truediv__",
+        "__get__",
+    }
+)
 BANNED_TYPE_NAMES: frozenset[str] = frozenset({"Any", "object", "TYPE_CHECKING"})
 
 STDLIB_MODULES: frozenset[str] = frozenset(
@@ -117,12 +150,10 @@ def _check_docstring(
             params.append(node.args.vararg.arg)
         if node.args.kwarg is not None:
             params.append(node.args.kwarg.arg)
-        is_test_fn = os.path.basename(filepath).startswith("test_") and node.name.startswith("test_")
-        if params and not is_test_fn:
-            for p_name in params:
-                pat = re.compile(rf"(^|\s|\*){re.escape(p_name)}\s*:")
-                if not pat.search(doc):
-                    return False
+        for p_name in params:
+            pat = re.compile(rf"(^|\s|\*){re.escape(p_name)}\s*:")
+            if not pat.search(doc):
+                return False
     _ = kind
     return True
 
@@ -141,6 +172,10 @@ def check_file(filepath: str, is_test_or_script: bool = False) -> bool:
         content = file_handle.read()
 
     if re.search(r"#\s*type:\s*ignore", content):
+        return False
+    if re.search(r"#\s*pragma:\s*no\s*cover", content):
+        return False
+    if re.search(r"#\s*noqa\b", content):
         return False
 
     tree = ast.parse(content, filename=filepath)

@@ -983,8 +983,8 @@ def test_dataclasses_and_pytree_registration() -> None:
     mapped_nmp_cls = mappable_dataclass(NonMappablePoint)
     mapped_nmp = mapped_nmp_cls(5, 6)
     assert isinstance(mapped_nmp, MappableDataclassProtocol)
-    assert mapped_nmp.__chex_mappable_fields__() == ("x", "y")
-    assert mapped_nmp.__chex_field_values__() == (5, 6)
+    assert mapped_nmp.chex_mappable_fields() == ("x", "y")
+    assert mapped_nmp.chex_field_values() == (5, 6)
 
     @dataclass(mappable_dataclass=False, registered_with_pytree=False)
     class RawDataclassPoint:
@@ -1243,7 +1243,10 @@ def test_cross_ecosystem_dataclass_autodiff_and_devices(tmp_path: pathlib.Path) 
         w: jnp.ndarray
         b: jnp.ndarray
 
-    init_p = _ModelParams(w=jnp.array([1.0, 2.0]), b=jnp.array([0.5]))
+    w_init = jnp.array([1.0, 2.0])
+    b_init = jnp.array([0.5])
+    assert isinstance(w_init, jnp.ndarray) and isinstance(b_init, jnp.ndarray)
+    init_p = _ModelParams(w=w_init, b=b_init)
     assert init_p._fields == ("w", "b")
     assert set(init_p._asdict().keys()) == {"w", "b"}
     remade = _ModelParams._make((jnp.array([1.0, 2.0]), jnp.array([0.5])))
@@ -1282,7 +1285,10 @@ def test_cross_ecosystem_dataclass_autodiff_and_devices(tmp_path: pathlib.Path) 
         _ = kwargs
         p = args[0]
         assert isinstance(p, _ModelParams)
-        res = jnp.sum(p.w * p.w) + jnp.sum(p.b * p.b)
+        sum_w = jnp.sum(p.w * p.w)
+        sum_b = jnp.sum(p.b * p.b)
+        assert isinstance(sum_w, jnp.ndarray) and isinstance(sum_b, jnp.ndarray)
+        res = sum_w + sum_b
         assert isinstance(res, jnp.ndarray)
         return res
 
@@ -1429,6 +1435,9 @@ def test_scripts_verification_suite(tmp_path: pathlib.Path) -> None:
         ("bad_banned_name.py", '"""Doc."""\nx: object = 1\n'),
         ("bad_banned_call.py", '"""Doc."""\nx = getattr(1, "real")\n'),
         ("bad_banned_attr.py", '"""Doc."""\nimport typing\nx = typing.Any\n'),
+        ("bad_no_cover.py", '"""Doc."""\nx: int = 1  # pragma:' + " no cover\n"),
+        ("bad_noqa_src.py", '"""Doc."""\nx: int = 1  # no' + "qa: E501\n"),
+        ("bad_snapshots_in_src.py", '"""Doc."""\nimport ml_ecosystem_snapshots\n'),
     ]
     for fname, src_text in bad_files:
         fpath = tmp_path / fname
@@ -1436,6 +1445,7 @@ def test_scripts_verification_suite(tmp_path: pathlib.Path) -> None:
         assert not check_3rdparty_deps.check_file(str(fpath), is_test_or_script=False)
 
     # 2. check_api_parity
+    assert check_api_parity.load_cached_proven_chex_names(str(tmp_path / "missing_chex_snap.json")) == set()
     assert check_api_parity.extract_snapshot_param_names("()") == []
     assert check_api_parity.extract_snapshot_param_names("(a: Tuple[int, int], b=1) -> None") == ["a", "b"]
     assert check_api_parity.extract_snapshot_param_names("(x, /, *, y=2)") == ["x", "y"]
@@ -1482,3 +1492,10 @@ def test_scripts_verification_suite(tmp_path: pathlib.Path) -> None:
     )
     update_badges.update_readme(str(fake_readme), test_cov=100.0, doc_cov=100.0, todo_path="CHEX_TODO.md")
     assert "test_coverage-100%25-brightgreen" in fake_readme.read_text(encoding="utf-8")
+
+
+def test_lint_typing_entrypoint() -> None:
+    """Verify ``scripts/lint_typing.py`` delegates to ``check_3rdparty_deps.main``."""
+    import scripts.lint_typing as lt
+
+    lt.main(["scripts/lint_typing.py"])

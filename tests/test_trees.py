@@ -39,6 +39,7 @@ from zero_chex import (
     assert_tree_is_sharded,
     assert_tree_no_nans,
     assert_tree_no_nones,
+    assert_tree_shape,
     assert_tree_shape_prefix,
     assert_tree_shape_suffix,
     assert_trees_all_close,
@@ -240,6 +241,10 @@ def test_single_tree_assertions() -> None:
         assert_tree_no_nones(None)
     with pytest.raises(AssertionError, match="None detected"):
         assert_tree_no_nones({"a": None})
+
+    assert_tree_shape({"a": arr, "b": ZeroArray.ones((2, 3, 4))}, ("B", 3, ...))
+    with pytest.raises(AssertionError, match="does not match expected pattern"):
+        assert_tree_shape({"a": arr, "b": ZeroArray.ones((5, 3, 4))}, ("B", 3, 4))
 
     assert_tree_shape_prefix({"a": arr}, (2, 3))
     with pytest.raises(AssertionError, match="expected prefix"):
@@ -556,13 +561,16 @@ def test_cross_ecosystem_pytree_integration(tmp_path: pathlib.Path) -> None:
     assert_tree_is_on_host({"sa": sa_1}, allow_cpu_device=False)
     assert_tree_is_on_device({"sa": sa_1}, platform="cpu")
 
+    rec_x1 = jnp.array([[1.0, 2.0], [3.0, 4.0]])
+    rec_x2 = jnp.array([[1.0, 2.0], [3.0, 4.0]])
+    assert isinstance(rec_x1, jnp.ndarray) and isinstance(rec_x2, jnp.ndarray)
     rec_1: Record[dict[str, jnp.ndarray]] = Record(
         metadata=RecordMetadata(index=0, record_key=1),
-        data={"x": jnp.array([[1.0, 2.0], [3.0, 4.0]])},
+        data={"x": rec_x1},
     )
     rec_2: Record[dict[str, jnp.ndarray]] = Record(
         metadata=RecordMetadata(index=1, record_key=2),
-        data={"x": jnp.array([[1.0, 2.0], [3.0, 4.0]])},
+        data={"x": rec_x2},
     )
     assert_trees_all_close(rec_1, rec_2)
     assert_trees_all_equal_shapes_and_dtypes(rec_1, rec_2)
@@ -572,13 +580,15 @@ def test_cross_ecosystem_pytree_integration(tmp_path: pathlib.Path) -> None:
 
     # 7. Sharding and device assertions across NamedSharding, PartitionSpec, GlobalArraySharding, and Variable
     mesh = Mesh(devices=["cpu:0", "cpu:1"], axis_names=("x",))
-    named_sharding = NamedSharding(mesh, PartitionSpec("x"))
-    sharded_jax = jnp.ndarray(jnp.array([1.0, 2.0])._tensor, sharding=named_sharding)
-    pspec_jax = jnp.ndarray(jnp.array([1.0, 2.0])._tensor, sharding=PartitionSpec("x"))
+    named_sharding = NamedSharding(mesh, PartitionSpec(("x",)))
+    base_12 = jnp.array([1.0, 2.0])
+    assert isinstance(base_12, jnp.ndarray)
+    sharded_jax = jnp.ndarray(base_12._tensor, sharding=named_sharding)
+    pspec_jax = jnp.ndarray(base_12._tensor, sharding=PartitionSpec(("x",)))
     log_mesh = LogicalMesh({"x": 2})
     _ = log_mesh
     orbax_sharding = GlobalArraySharding()
-    orbax_jax = jnp.ndarray(jnp.array([1.0, 2.0])._tensor, sharding=orbax_sharding)
+    orbax_jax = jnp.ndarray(base_12._tensor, sharding=orbax_sharding)
     sharded_flax_state = State(
         {
             "named": Param(sharded_jax),
@@ -599,7 +609,9 @@ def test_cross_ecosystem_pytree_integration(tmp_path: pathlib.Path) -> None:
     assert_tree_is_on_device({"a": sharded_jax, "b": orbax_jax, "c": ct1, "v": Param(ct1)}, platform="cpu")
     assert_tree_is_on_host({"a": jnp.array([1.0, 2.0]), "c": ct1, "p_scalar": Param(1.0)})
     plain_mesh = Mesh(devices=["cpu"], axis_names=("x",))
-    plain_sharded = jnp.ndarray(jnp.array([1.0])._tensor, sharding=NamedSharding(plain_mesh, PartitionSpec("x")))
+    base_1 = jnp.array([1.0])
+    assert isinstance(base_1, jnp.ndarray)
+    plain_sharded = jnp.ndarray(base_1._tensor, sharding=NamedSharding(plain_mesh, PartitionSpec(("x",))))
     assert_tree_is_sharded({"p": plain_sharded}, devices=[Device("cpu", 0)])
 
     # 8. External zero_jax.tree_util registration delegation
@@ -616,7 +628,7 @@ def test_cross_ecosystem_pytree_integration(tmp_path: pathlib.Path) -> None:
         lambda b: ([(jax_tree_util.GetAttrKey("x"), b.x)], ()),
         lambda _aux, children: _JaxKeyedBox(children[0]),
     )
-    box1 = _JaxKeyedBox(jnp.array([1.0, 2.0]))
+    box1 = _JaxKeyedBox(base_12)
     box2 = tree_map(_identity_leaf, box1)
     assert isinstance(box2, _JaxKeyedBox)
     assert_trees_all_close(box1, box2)
@@ -632,7 +644,9 @@ def test_cross_ecosystem_pytree_integration(tmp_path: pathlib.Path) -> None:
         lambda b: ([b.x], ()),
         lambda _aux, children: _JaxPlainBox(children[0]),
     )
-    pbox1 = _JaxPlainBox(jnp.array([3.0, 4.0]))
+    base_34 = jnp.array([3.0, 4.0])
+    assert isinstance(base_34, jnp.ndarray)
+    pbox1 = _JaxPlainBox(base_34)
     pbox2 = tree_map(_identity_leaf, pbox1)
     assert isinstance(pbox2, _JaxPlainBox)
     assert_trees_all_close(pbox1, pbox2)

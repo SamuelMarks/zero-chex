@@ -192,9 +192,11 @@ def test_variants_and_testcase() -> None:
             fn = self.variant(_dev_fn, device=Device("cpu", 0))
             fn_str = self.variant(_dev_fn, device="cpu:0")
             fn_backend = self.variant(_dev_fn, backend="cpu")
-            _ = fn_str(ZeroArray([1.0]), jnp.array([1.0]), scale=1)
-            _ = fn_backend(ZeroArray([1.0]), jnp.array([1.0]), scale=1)
-            return fn(ZeroArray([1.0]), jnp.array([1.0]), scale=1)
+            j1 = jnp.array([1.0])
+            assert isinstance(j1, jnp.ndarray)
+            _ = fn_str(ZeroArray([1.0]), j1, scale=1)
+            _ = fn_backend(ZeroArray([1.0]), j1, scale=1)
+            return fn(ZeroArray([1.0]), j1, scale=1)
 
         @variants(without_device=True)
         def run_without_device(self) -> int:
@@ -385,10 +387,12 @@ def test_variants_and_testcase() -> None:
                 """
                 return lin(x), st, ost
 
+            x_in = jnp.array([[1.0, 2.0]])
+            assert isinstance(x_in, jnp.ndarray)
             wrapped_mod = self.variant(lin)
-            _ = wrapped_mod(jnp.array([[1.0, 2.0]]))
+            _ = wrapped_mod(x_in)
             wrapped_step = self.variant(_step)
-            out, _, _ = wrapped_step(jnp.array([[1.0, 2.0]]), state, opt_state)
+            out, _, _ = wrapped_step(x_in, state, opt_state)
             return out
 
     eco_case = EcosystemVariantTest()

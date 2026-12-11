@@ -53,6 +53,7 @@ def test_all_assertions_disabled() -> None:
         chex.assert_tree_is_sharded({"a": x})
         chex.assert_tree_no_nans({"a": float("nan")})
         chex.assert_tree_no_nones({"a": None})
+        chex.assert_tree_shape({"a": x}, (9, 9))
         chex.assert_tree_shape_prefix({"a": x}, (9, 9))
         chex.assert_tree_shape_suffix({"a": x}, (9, 9))
         chex.assert_trees_all_close({"a": 1.0}, {"a": 99.0})

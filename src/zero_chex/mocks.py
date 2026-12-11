@@ -8,7 +8,7 @@ import math
 import unittest.mock
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from types import TracebackType
-from typing import Generic, Protocol, TypeVar, Union, overload, runtime_checkable
+from typing import Generic, ParamSpec, Protocol, TypeAlias, TypeGuard, TypeVar, overload, runtime_checkable
 
 import zero_jax
 import zero_jax._config_internal as _jax_cfg
@@ -18,13 +18,21 @@ import zero_optax.losses.regression as _optax_regression
 from ml_switcheroo_compiler.core.tensor import TensorConfig as _CompilerTensorConfig
 from ml_switcheroo_compiler.tracing.state import global_tracing_state
 from ml_switcheroo_compiler.tracing.tracer import ProxyTensor as _ProxyTensor
-from ml_switcheroo_ir import DType, LogicalNode, TensorSpec
-from typing_extensions import ParamSpec, TypeGuard
+from ml_switcheroo_ir import DType, Err, LogicalNode, NonEmpty, TensorSpec
 from zero_jax._types import PyTree as JaxPyTree
 from zero_jax.api.ad import CustomJVPWrapper, CustomVJPWrapper
 from zero_optax._types import ArrayLike as _OptaxArrayLike
 from zero_optax._types import DTypeLike as _OptaxDTypeLike
 
+from zero_chex._algebra.errors import (
+    ChexifyBatchDomainFault,
+    NumericalGradDomainFault,
+    TraceCountDomainFault,
+    format_zero_chex_error,
+    raise_chex_domain_error,
+)
+from zero_chex._algebra.identifiers import validate_diff_order
+from zero_chex._algebra.witnesses import CHEXIFY_MESSAGES_MONOID
 from zero_chex._src.asserts_internal import (
     RUNTIME_STATE as _STATE,
 )
@@ -167,7 +175,7 @@ class _TaylorJet:
             Sum _TaylorJet.
         """
         a, b = self._align(other)
-        return _TaylorJet(tuple(x + y for x, y in zip(a, b)))
+        return _TaylorJet(tuple(x + y for x, y in zip(a, b, strict=False)))
 
     def __radd__(self, other: _TaylorJet | float | int) -> _TaylorJet:
         """Right-add a scalar or Taylor jet.
@@ -178,7 +186,7 @@ class _TaylorJet:
         Returns:
             Sum _TaylorJet.
         """
-        return self.__add__(other)
+        return self + other
 
     def __sub__(self, other: _TaylorJet | float | int) -> _TaylorJet:
         """Subtract a Taylor jet or scalar.
@@ -190,7 +198,7 @@ class _TaylorJet:
             Difference _TaylorJet.
         """
         a, b = self._align(other)
-        return _TaylorJet(tuple(x - y for x, y in zip(a, b)))
+        return _TaylorJet(tuple(x - y for x, y in zip(a, b, strict=False)))
 
     def __rsub__(self, other: _TaylorJet | float | int) -> _TaylorJet:
         """Right-subtract this Taylor jet from a scalar.
@@ -202,7 +210,7 @@ class _TaylorJet:
             Difference _TaylorJet.
         """
         a, b = self._align(other)
-        return _TaylorJet(tuple(y - x for x, y in zip(a, b)))
+        return _TaylorJet(tuple(y - x for x, y in zip(a, b, strict=False)))
 
     def __neg__(self) -> _TaylorJet:
         """Negate all Taylor coefficients.
@@ -253,7 +261,7 @@ class _TaylorJet:
         Returns:
             Product _TaylorJet.
         """
-        return self.__mul__(other)
+        return self * other
 
     def __truediv__(self, other: _TaylorJet | float | int) -> _TaylorJet:
         """Divide this Taylor jet by another Taylor jet or scalar via power series recurrence.
@@ -283,7 +291,7 @@ class _TaylorJet:
         Returns:
             Quotient _TaylorJet.
         """
-        return _TaylorJet.constant(float(other), self.order).__truediv__(self)
+        return _TaylorJet.constant(float(other), self.order) / self
 
     def __pow__(self, exponent: int | float) -> _TaylorJet:
         """Raise this Taylor jet to an integer or real power.
@@ -584,13 +592,17 @@ class _TaylorJetArray:
             Resulting _TaylorJetArray.
         """
         if isinstance(other, _TaylorJetArray):
-            return _TaylorJetArray([op(a, b) for a, b in zip(self._jets, other.jets)], self._shape, self._dtype)
+            return _TaylorJetArray(
+                [op(a, b) for a, b in zip(self._jets, other.jets, strict=False)], self._shape, self._dtype
+            )
         if isinstance(other, (_TaylorJet, int, float)):
             return _TaylorJetArray([op(a, other) for a in self._jets], self._shape, self._dtype)
         other_scalars = [_scalar_from_numeric(v) for v in _extract_flat_scalars(other)]
         if len(other_scalars) == 1:
             return _TaylorJetArray([op(a, other_scalars[0]) for a in self._jets], self._shape, self._dtype)
-        return _TaylorJetArray([op(a, b) for a, b in zip(self._jets, other_scalars)], self._shape, self._dtype)
+        return _TaylorJetArray(
+            [op(a, b) for a, b in zip(self._jets, other_scalars, strict=False)], self._shape, self._dtype
+        )
 
     def __add__(self, other: _TaylorJetArray | _TaylorJet | ArrayProtocol | float | int) -> _TaylorJetArray:
         """Elementwise addition.
@@ -612,7 +624,7 @@ class _TaylorJetArray:
         Returns:
             Sum _TaylorJetArray.
         """
-        return self.__add__(other)
+        return self + other
 
     def __sub__(self, other: _TaylorJetArray | _TaylorJet | ArrayProtocol | float | int) -> _TaylorJetArray:
         """Elementwise subtraction.
@@ -656,7 +668,7 @@ class _TaylorJetArray:
         Returns:
             Product _TaylorJetArray.
         """
-        return self.__mul__(other)
+        return self * other
 
     def __truediv__(self, other: _TaylorJetArray | _TaylorJet | ArrayProtocol | float | int) -> _TaylorJetArray:
         """Elementwise division.
@@ -747,17 +759,17 @@ class VariadicPyTreeCallableProtocol(Protocol):
         ...
 
 
-DifferentiableCallable = Union[
-    AnalyticalGradCallableProtocol,
-    VariadicNumericCallableProtocol,
-    VariadicPyTreeCallableProtocol,
-    Callable[[Numeric], Numeric],
-    Callable[[Numeric, Numeric], Numeric],
-    Callable[[Numeric, Numeric, Numeric], Numeric],
-    Callable[[PyTree], PyTree],
-    Callable[[PyTree, PyTree], PyTree],
-    Callable[[PyTree, PyTree, PyTree], PyTree],
-]
+DifferentiableCallable: TypeAlias = (
+    AnalyticalGradCallableProtocol
+    | VariadicNumericCallableProtocol
+    | VariadicPyTreeCallableProtocol
+    | Callable[[Numeric], Numeric]
+    | Callable[[Numeric, Numeric], Numeric]
+    | Callable[[Numeric, Numeric, Numeric], Numeric]
+    | Callable[[PyTree], PyTree]
+    | Callable[[PyTree, PyTree], PyTree]
+    | Callable[[PyTree, PyTree, PyTree], PyTree]
+)
 
 
 def _is_numeric_arg(val: PyTree) -> TypeGuard[Numeric]:
@@ -947,7 +959,8 @@ class MaxTracesWrapper(Generic[P, R]):
                 if are_asserts_enabled() and self._max_traces is not None and current > self._max_traces:
                     if global_tracing_state.is_tracing:
                         global_tracing_state.stop_tracing()
-                    raise AssertionError(f"Function is traced > {self._max_traces} times! (actual: {current})")
+                    fault = TraceCountDomainFault(max_traces=self._max_traces, actual_traces=current)
+                    raise AssertionError(format_zero_chex_error(fault))
         return self._fn(*args, **kwargs)
 
 
@@ -1062,6 +1075,7 @@ def _check_result_for_chexify(result: R, errors: frozenset[str]) -> AssertionErr
         An AssertionError if an enabled check category fails, or None.
     """
     leaves = tree_leaves(result) if _is_pytree_result(result) else []
+    accumulated: tuple[str, ...] = CHEXIFY_MESSAGES_MONOID.empty()
     for leaf in leaves:
         if isinstance(leaf, LogicalNode):
             if (
@@ -1069,7 +1083,10 @@ def _check_result_for_chexify(result: R, errors: frozenset[str]) -> AssertionErr
                 and leaf.op_type in ("Div", "TrueDiv", "FloorDiv", "Mod")
                 and leaf.attributes.get("divisor") == 0
             ):
-                return AssertionError(f"Chexify division by zero check failed in LogicalNode {leaf.id!r}")
+                accumulated = CHEXIFY_MESSAGES_MONOID.combine(
+                    accumulated,
+                    (f"Chexify division by zero check failed in LogicalNode {leaf.id!r}",),
+                )
             if "index" in errors and leaf.op_type in ("Gather", "Slice", "Index"):
                 idx_attr = leaf.attributes.get("index")
                 if (
@@ -1078,23 +1095,40 @@ def _check_result_for_chexify(result: R, errors: frozenset[str]) -> AssertionErr
                     and isinstance(leaf.shape_metadata[0], int)
                     and (idx_attr < -leaf.shape_metadata[0] or idx_attr >= leaf.shape_metadata[0])
                 ):
-                    return AssertionError(
-                        f"Chexify index out-of-bounds check failed in LogicalNode {leaf.id!r}: "
-                        f"index {idx_attr} for dimension {leaf.shape_metadata[0]}"
+                    accumulated = CHEXIFY_MESSAGES_MONOID.combine(
+                        accumulated,
+                        (
+                            f"Chexify index out-of-bounds check failed in LogicalNode {leaf.id!r}: "
+                            f"index {idx_attr} for dimension {leaf.shape_metadata[0]}",
+                        ),
                     )
             val_attr = leaf.attributes.get("value")
             if "nan" in errors and isinstance(val_attr, (int, float)) and not math.isfinite(float(val_attr)):
-                return AssertionError(f"Chexify NaN/Inf check failed on LogicalNode value: {val_attr!r}")
+                accumulated = CHEXIFY_MESSAGES_MONOID.combine(
+                    accumulated,
+                    (f"Chexify NaN/Inf check failed on LogicalNode value: {val_attr!r}",),
+                )
 
         if "nan" in errors:
             scalars: list[Scalar] = _extract_flat_scalars(leaf)
             for val in scalars:
                 if isinstance(val, complex):
                     if not (math.isfinite(val.real) and math.isfinite(val.imag)):
-                        return AssertionError(f"Chexify NaN/Inf check failed on value: {val!r}")
-                else:
-                    if not math.isfinite(float(val)):
-                        return AssertionError(f"Chexify NaN/Inf check failed on value: {val!r}")
+                        accumulated = CHEXIFY_MESSAGES_MONOID.combine(
+                            accumulated,
+                            (f"Chexify NaN/Inf check failed on value: {val!r}",),
+                        )
+                elif not math.isfinite(float(val)):
+                    accumulated = CHEXIFY_MESSAGES_MONOID.combine(
+                        accumulated,
+                        (f"Chexify NaN/Inf check failed on value: {val!r}",),
+                    )
+    if accumulated:
+        batch_fault = ChexifyBatchDomainFault(
+            categories=errors,
+            messages=NonEmpty(head=accumulated[0], tail=accumulated[1:]),
+        )
+        return AssertionError(batch_fault.messages.head)
     return None
 
 
@@ -1381,6 +1415,27 @@ def _pytree_to_float_list(tree: PyTree) -> list[float]:
     return out
 
 
+def _jax_array_from_floats(values: Sequence[float], shape: tuple[int, ...]) -> JaxNdarray:
+    """Construct a shaped ``JaxNdarray`` from a flat sequence of floats.
+
+    Args:
+        values: Flat sequence of floating-point elements.
+        shape: Target tensor shape tuple (may be empty ``()`` for 0-D scalars).
+
+    Returns:
+        Shaped ``JaxNdarray`` instance.
+    """
+    if not shape:
+        raw_scalar = jnp.array(values[0])
+        assert isinstance(raw_scalar, JaxNdarray)
+        return raw_scalar
+    raw_flat = jnp.array(list(values))
+    assert isinstance(raw_flat, JaxNdarray)
+    reshaped = raw_flat.reshape(shape)
+    assert isinstance(reshaped, JaxNdarray)
+    return reshaped
+
+
 def _rebuild_pytree_from_floats(template: PyTree, flat_values: Sequence[float]) -> PyTree:
     """Rebuild a PyTree from a flat sequence of floats matching template's leaf shapes.
 
@@ -1399,7 +1454,7 @@ def _rebuild_pytree_from_floats(template: PyTree, flat_values: Sequence[float]) 
             count = int(leaf.size)
             chunk = list(flat_values[offset : offset + count])
             offset += count
-            new_leaves.append(jnp.array(chunk).reshape(leaf.shape))
+            new_leaves.append(_jax_array_from_floats(chunk, leaf.shape))
         elif isinstance(leaf, ArrayProtocol):
             count = leaf.size
             chunk = list(flat_values[offset : offset + count])
@@ -1550,7 +1605,7 @@ def _build_unit_tangent_args(
         assert isinstance(arg, JaxNdarray)
         n_elems = math.prod(arg.shape) if arg.shape else 1
         flat_t = [1.0 if (idx == arg_idx and k == elem_idx) else 0.0 for k in range(n_elems)]
-        t_arr: JaxNdarray = jnp.array(flat_t).reshape(arg.shape) if arg.shape else jnp.array(flat_t[0])
+        t_arr: JaxNdarray = _jax_array_from_floats(flat_t, arg.shape)
         tangents.append(t_arr)
     return tuple(tangents)
 
@@ -1578,9 +1633,9 @@ def _compute_autodiff_nth_derivative(
         order == 1 and any(isinstance(a, (JaxNdarray, CompilerTensor)) for a in f_args)
     ):
         jax_args = [
-            jnp.array(_pytree_to_float_list(a)).reshape(_get_shape(a))
+            _jax_array_from_floats(_pytree_to_float_list(a), _get_shape(a))
             if isinstance(a, (ArrayProtocol, CompilerTensor, JaxNdarray))
-            else (jnp.array(float(a)) if isinstance(a, (int, float, bool)) else a)
+            else (_jax_array_from_floats([float(a)], ()) if isinstance(a, (int, float, bool)) else a)
             for a in f_args
         ]
         if isinstance(f, CustomVJPWrapper) and f.fwd is not None and f.bwd is not None:
@@ -1704,11 +1759,19 @@ def assert_numerical_grads(
     """
     if not are_asserts_enabled():
         return
-    if order < 1:
-        raise ValueError("Differentiation order must be at least 1.")
+    order_res = validate_diff_order(order)
+    if isinstance(order_res, Err):
+        raise ValueError(format_zero_chex_error(order_res.error))
     if atol < 0.0:
-        _raise_chex_error(
-            f"Tolerance atol must be non-negative, got {atol}.",
+        raise_chex_domain_error(
+            NumericalGradDomainFault(
+                arg_index=0,
+                elem_index=0,
+                analytical=0.0,
+                numerical=0.0,
+                atol=atol,
+                detail=f"Tolerance atol must be non-negative, got {atol}.",
+            ),
             custom_message=custom_message,
             custom_message_format_vars=custom_message_format_vars,
             include_default_message=include_default_message,
@@ -1778,9 +1841,14 @@ def assert_numerical_grads(
                     exception_type=exception_type,
                 )
             if abs(ad_grad - fd_grad) > atol + rtol * abs(fd_grad):
-                _raise_chex_error(
-                    f"Gradient mismatch at arg {arg_idx}[{elem_idx}]: "
-                    f"analytical={ad_grad}, numerical={fd_grad}, atol={atol}.",
+                raise_chex_domain_error(
+                    NumericalGradDomainFault(
+                        arg_index=arg_idx,
+                        elem_index=elem_idx,
+                        analytical=ad_grad,
+                        numerical=fd_grad,
+                        atol=atol,
+                    ),
                     custom_message=custom_message,
                     custom_message_format_vars=custom_message_format_vars,
                     include_default_message=include_default_message,

@@ -340,6 +340,7 @@ def test_assert_rank_shape_size_type() -> None:
 def test_cross_ecosystem_tensor_assertions() -> None:
     """Test tensor assertions on zero_jax, ml_switcheroo_compiler, zero_flax, and zero_grain objects."""
     j_arr = jnp.zeros((2, 3, 4), dtype="float32")
+    assert isinstance(j_arr, jnp.ndarray)
     c_ten = CompilerTensor(
         [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]],
         TensorConfig(shape=(2, 4), dtype=CompilerDType.float32),
@@ -392,7 +393,6 @@ def test_cross_ecosystem_tensor_assertions() -> None:
     assert z2d.tolist() == [[1.0, 2.0], [3.0, 4.0]]
     j_from_z = z2d.to_jax_array()
     assert j_from_z.shape == (2, 2)
-    assert z2d.__jax_array__().shape == (2, 2)
     assert z2d == j_from_z
     z_roundtrip = ZeroArray.from_jax_array(j_from_z)
     assert z_roundtrip == z2d

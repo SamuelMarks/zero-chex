@@ -5,14 +5,19 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 
+from ml_switcheroo_ir import Err, Ok, Result
+
+from zero_chex._algebra.errors import (
+    ScalarDomainFault,
+    ZeroChexDomainError,
+    raise_chex_boundary,
+    raise_chex_domain_error,
+)
 from zero_chex._src.asserts_internal import (
     are_asserts_enabled,
 )
 from zero_chex._src.asserts_internal import (
     extract_flat_scalars as _extract_flat_scalars,
-)
-from zero_chex._src.asserts_internal import (
-    raise_chex_error as _raise_chex_error,
 )
 from zero_chex.types import (
     ArrayProtocol,
@@ -23,46 +28,58 @@ from zero_chex.types import (
 )
 
 
-def _extract_scalar_value(x: PyTree) -> Scalar:
-    """Validate that x is a numeric scalar or 0-D array and return its raw scalar value.
+def _extract_scalar_result(x: PyTree) -> Result[ZeroChexDomainError, Scalar]:
+    """Purely validate that ``x`` is a numeric scalar or 0-D array and return ``Result``.
 
     Args:
         x: Value to validate and extract.
 
     Returns:
-        Python scalar (int, float, complex, or bool).
-
-    Raises:
-        AssertionError: If x is not a scalar or is a multi-dimensional array.
+        ``Ok(Scalar)`` when ``x`` is a scalar or 0-D array, else ``Err(ScalarDomainFault)``.
     """
     if isinstance(x, VariableLeafProtocol):
-        return _extract_scalar_value(x.value)
+        return _extract_scalar_result(x.value)
     if isinstance(x, (int, float, complex, bool)):
-        return x
+        return Ok(x)
     if isinstance(x, ArrayProtocol) and x.shape == ():
         items = _extract_flat_scalars(x)
         if items:
-            return items[0]
-        raise AssertionError(f"The argument {x!r} is an empty 0-D array with no scalar value.")
-    raise AssertionError(f"The argument {x!r} must be a scalar, got {type(x).__name__}.")
+            return Ok(items[0])
+        return Err(
+            ScalarDomainFault(
+                actual_repr=repr(x),
+                constraint=f"The argument {x!r} is an empty 0-D array with no scalar value.",
+            )
+        )
+    return Err(
+        ScalarDomainFault(
+            actual_repr=repr(x),
+            constraint=f"The argument {x!r} must be a scalar, got {type(x).__name__}.",
+        )
+    )
 
 
-def _extract_real_scalar_float(x: PyTree) -> float:
-    """Validate that x is an ordered real numeric scalar and return its float value.
+def _extract_real_scalar_result(x: PyTree) -> Result[ZeroChexDomainError, float]:
+    """Purely validate that ``x`` is an ordered real numeric scalar and return ``Result``.
 
     Args:
         x: Value to validate and convert.
 
     Returns:
-        Floating-point representation of x.
-
-    Raises:
-        AssertionError: If x is not a scalar, is complex, or is a multi-dimensional array.
+        ``Ok(float)`` when ``x`` is a real scalar, else ``Err(ScalarDomainFault)``.
     """
-    raw = _extract_scalar_value(x)
+    raw_res = _extract_scalar_result(x)
+    if isinstance(raw_res, Err):
+        return raw_res
+    raw = raw_res.value
     if isinstance(raw, complex):
-        raise AssertionError(f"The argument {x!r} must be a real scalar for ordering comparisons, got complex {raw!r}.")
-    return float(raw)
+        return Err(
+            ScalarDomainFault(
+                actual_repr=repr(x),
+                constraint=f"The argument {x!r} must be a real scalar for ordering comparisons, got complex {raw!r}.",
+            )
+        )
+    return Ok(float(raw))
 
 
 def assert_scalar(
@@ -87,16 +104,13 @@ def assert_scalar(
     """
     if not are_asserts_enabled():
         return
-    try:
-        _extract_scalar_value(x)
-    except AssertionError as exc:
-        _raise_chex_error(
-            str(exc),
-            custom_message=custom_message,
-            custom_message_format_vars=custom_message_format_vars,
-            include_default_message=include_default_message,
-            exception_type=exception_type,
-        )
+    raise_chex_boundary(
+        _extract_scalar_result(x),
+        custom_message=custom_message,
+        custom_message_format_vars=custom_message_format_vars,
+        include_default_message=include_default_message,
+        exception_type=exception_type,
+    )
 
 
 def assert_scalar_in(
@@ -127,34 +141,36 @@ def assert_scalar_in(
     """
     if not are_asserts_enabled():
         return
-    try:
-        val = _extract_real_scalar_float(x)
-    except AssertionError as exc:
-        _raise_chex_error(
-            str(exc),
+    val = raise_chex_boundary(
+        _extract_real_scalar_result(x),
+        custom_message=custom_message,
+        custom_message_format_vars=custom_message_format_vars,
+        include_default_message=include_default_message,
+        exception_type=exception_type,
+    )
+    if included:
+        if math.isnan(val) or not (min_ <= val <= max_):
+            raise_chex_domain_error(
+                ScalarDomainFault(
+                    actual_repr=repr(val),
+                    constraint=f"The argument x must be in [{min_}, {max_}], was {val}.",
+                ),
+                custom_message=custom_message,
+                custom_message_format_vars=custom_message_format_vars,
+                include_default_message=include_default_message,
+                exception_type=exception_type,
+            )
+    elif math.isnan(val) or not (min_ < val < max_):
+        raise_chex_domain_error(
+            ScalarDomainFault(
+                actual_repr=repr(val),
+                constraint=f"The argument x must be in ({min_}, {max_}), was {val}.",
+            ),
             custom_message=custom_message,
             custom_message_format_vars=custom_message_format_vars,
             include_default_message=include_default_message,
             exception_type=exception_type,
         )
-    if included:
-        if math.isnan(val) or not (min_ <= val <= max_):
-            _raise_chex_error(
-                f"The argument x must be in [{min_}, {max_}], was {val}.",
-                custom_message=custom_message,
-                custom_message_format_vars=custom_message_format_vars,
-                include_default_message=include_default_message,
-                exception_type=exception_type,
-            )
-    else:
-        if math.isnan(val) or not (min_ < val < max_):
-            _raise_chex_error(
-                f"The argument x must be in ({min_}, {max_}), was {val}.",
-                custom_message=custom_message,
-                custom_message_format_vars=custom_message_format_vars,
-                include_default_message=include_default_message,
-                exception_type=exception_type,
-            )
 
 
 def assert_scalar_negative(
@@ -179,19 +195,19 @@ def assert_scalar_negative(
     """
     if not are_asserts_enabled():
         return
-    try:
-        val = _extract_real_scalar_float(x)
-    except AssertionError as exc:
-        _raise_chex_error(
-            str(exc),
-            custom_message=custom_message,
-            custom_message_format_vars=custom_message_format_vars,
-            include_default_message=include_default_message,
-            exception_type=exception_type,
-        )
+    val = raise_chex_boundary(
+        _extract_real_scalar_result(x),
+        custom_message=custom_message,
+        custom_message_format_vars=custom_message_format_vars,
+        include_default_message=include_default_message,
+        exception_type=exception_type,
+    )
     if math.isnan(val) or not (val < 0):
-        _raise_chex_error(
-            f"The argument x must be negative, was {val}.",
+        raise_chex_domain_error(
+            ScalarDomainFault(
+                actual_repr=repr(val),
+                constraint=f"The argument x must be negative, was {val}.",
+            ),
             custom_message=custom_message,
             custom_message_format_vars=custom_message_format_vars,
             include_default_message=include_default_message,
@@ -221,19 +237,19 @@ def assert_scalar_non_negative(
     """
     if not are_asserts_enabled():
         return
-    try:
-        val = _extract_real_scalar_float(x)
-    except AssertionError as exc:
-        _raise_chex_error(
-            str(exc),
-            custom_message=custom_message,
-            custom_message_format_vars=custom_message_format_vars,
-            include_default_message=include_default_message,
-            exception_type=exception_type,
-        )
+    val = raise_chex_boundary(
+        _extract_real_scalar_result(x),
+        custom_message=custom_message,
+        custom_message_format_vars=custom_message_format_vars,
+        include_default_message=include_default_message,
+        exception_type=exception_type,
+    )
     if math.isnan(val) or not (val >= 0):
-        _raise_chex_error(
-            f"The argument x must be non-negative, was {val}.",
+        raise_chex_domain_error(
+            ScalarDomainFault(
+                actual_repr=repr(val),
+                constraint=f"The argument x must be non-negative, was {val}.",
+            ),
             custom_message=custom_message,
             custom_message_format_vars=custom_message_format_vars,
             include_default_message=include_default_message,
@@ -263,19 +279,19 @@ def assert_scalar_positive(
     """
     if not are_asserts_enabled():
         return
-    try:
-        val = _extract_real_scalar_float(x)
-    except AssertionError as exc:
-        _raise_chex_error(
-            str(exc),
-            custom_message=custom_message,
-            custom_message_format_vars=custom_message_format_vars,
-            include_default_message=include_default_message,
-            exception_type=exception_type,
-        )
+    val = raise_chex_boundary(
+        _extract_real_scalar_result(x),
+        custom_message=custom_message,
+        custom_message_format_vars=custom_message_format_vars,
+        include_default_message=include_default_message,
+        exception_type=exception_type,
+    )
     if math.isnan(val) or not (val > 0):
-        _raise_chex_error(
-            f"The argument x must be positive, was {val}.",
+        raise_chex_domain_error(
+            ScalarDomainFault(
+                actual_repr=repr(val),
+                constraint=f"The argument x must be positive, was {val}.",
+            ),
             custom_message=custom_message,
             custom_message_format_vars=custom_message_format_vars,
             include_default_message=include_default_message,

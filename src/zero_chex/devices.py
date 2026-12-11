@@ -5,12 +5,18 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from ml_switcheroo_compiler.core.device import Device as CompilerDevice
+from zero_jax._types import ArrayProtocol as JaxArrayProtocol
 
+from zero_chex._algebra.errors import (
+    DevicePlacementDomainFault,
+    raise_chex_boundary,
+    raise_chex_domain_error,
+)
 from zero_chex._src.asserts_internal import (
     are_asserts_enabled,
 )
 from zero_chex._src.asserts_internal import (
-    check_backend_permitted as _check_backend_permitted,
+    check_backend_permitted_result as _check_backend_permitted_result,
 )
 from zero_chex._src.asserts_internal import (
     num_devices_available as _num_devices_available,
@@ -41,7 +47,7 @@ from zero_chex.types import (
 
 
 def _coerce_device_item(
-    item: DeviceProtocol | CompilerDevice | str | int | float | bool | None,
+    item: DeviceProtocol | CompilerDevice | JaxArrayProtocol | tuple[int, ...] | str | int | float | bool | None,
 ) -> DeviceProtocol:
     """Convert a device object or string identifier (e.g. 'cpu:0') into a DeviceProtocol.
 
@@ -54,7 +60,7 @@ def _coerce_device_item(
     if isinstance(item, DeviceProtocol):
         return Device(item.platform.lower(), item.id)
     if isinstance(item, CompilerDevice):
-        return Device(str(item.device_type).split(".")[-1].lower(), item.index or 0)
+        return Device(item.type.lower(), item.index)
     raw = str(item).strip().lower()
     if ":" in raw:
         plat, idx_str = raw.split(":", 1)
@@ -76,7 +82,7 @@ def _extract_sharding_obj(
     if isinstance(leaf, FlaxVariable):
         meta_sharding = leaf.metadata.get("sharding")
         if isinstance(meta_sharding, Sequence) and not isinstance(meta_sharding, str) and len(meta_sharding) > 0:
-            return PartitionSpec(*[str(axis) for axis in meta_sharding])
+            return PartitionSpec(tuple(str(axis) for axis in meta_sharding))
         inner_val = leaf.value
         if isinstance(
             inner_val,
@@ -136,10 +142,10 @@ def _extract_leaf_devices(leaf: LeafValue) -> Sequence[DeviceProtocol] | None:
         if isinstance(sharding, (SingleDeviceSharding, NamedSharding, ShardingProtocol)):
             return tuple(_coerce_device_item(d) for d in sharding.device_set)
         t_dev = leaf._tensor.device
-        return (Device(str(t_dev.device_type).split(".")[-1].lower(), t_dev.index or 0),)
+        return (Device(t_dev.type.lower(), t_dev.index),)
     if isinstance(leaf, CompilerTensor):
         c_dev = leaf.device
-        return (Device(str(c_dev.device_type).split(".")[-1].lower(), c_dev.index or 0),)
+        return (Device(c_dev.type.lower(), c_dev.index),)
     if isinstance(leaf, SerializedArray):
         return (Device("cpu", 0),)
     return None
@@ -175,35 +181,31 @@ def assert_devices_available(
     if not are_asserts_enabled():
         return
     dtype_lower = devtype.lower()
-    try:
-        _check_backend_permitted(backend, dtype_lower)
-    except AssertionError as exc:
-        _raise_chex_error(
-            str(exc),
+    raise_chex_boundary(
+        _check_backend_permitted_result(backend, dtype_lower),
+        custom_message=custom_message,
+        custom_message_format_vars=custom_message_format_vars,
+        include_default_message=include_default_message,
+        exception_type=exception_type,
+    )
+    available = _num_devices_available(dtype_lower)
+    if not_less_than:
+        if available < n:
+            raise_chex_domain_error(
+                DevicePlacementDomainFault(detail=f"Only {available} < {n} {dtype_lower.upper()}s available."),
+                custom_message=custom_message,
+                custom_message_format_vars=custom_message_format_vars,
+                include_default_message=include_default_message,
+                exception_type=exception_type,
+            )
+    elif available != n:
+        raise_chex_domain_error(
+            DevicePlacementDomainFault(detail=f"No {n} {dtype_lower.upper()}s available (found {available})."),
             custom_message=custom_message,
             custom_message_format_vars=custom_message_format_vars,
             include_default_message=include_default_message,
             exception_type=exception_type,
         )
-    available = _num_devices_available(dtype_lower)
-    if not_less_than:
-        if available < n:
-            _raise_chex_error(
-                f"Only {available} < {n} {dtype_lower.upper()}s available.",
-                custom_message=custom_message,
-                custom_message_format_vars=custom_message_format_vars,
-                include_default_message=include_default_message,
-                exception_type=exception_type,
-            )
-    else:
-        if available != n:
-            _raise_chex_error(
-                f"No {n} {dtype_lower.upper()}s available (found {available}).",
-                custom_message=custom_message,
-                custom_message_format_vars=custom_message_format_vars,
-                include_default_message=include_default_message,
-                exception_type=exception_type,
-            )
 
 
 def assert_gpu_available(
@@ -228,19 +230,16 @@ def assert_gpu_available(
     """
     if not are_asserts_enabled():
         return
-    try:
-        _check_backend_permitted(backend, "gpu")
-    except AssertionError as exc:
-        _raise_chex_error(
-            str(exc),
-            custom_message=custom_message,
-            custom_message_format_vars=custom_message_format_vars,
-            include_default_message=include_default_message,
-            exception_type=exception_type,
-        )
+    raise_chex_boundary(
+        _check_backend_permitted_result(backend, "gpu"),
+        custom_message=custom_message,
+        custom_message_format_vars=custom_message_format_vars,
+        include_default_message=include_default_message,
+        exception_type=exception_type,
+    )
     if _num_devices_available("gpu") < 1:
-        _raise_chex_error(
-            "No GPU devices available.",
+        raise_chex_domain_error(
+            DevicePlacementDomainFault(detail="No GPU devices available."),
             custom_message=custom_message,
             custom_message_format_vars=custom_message_format_vars,
             include_default_message=include_default_message,
@@ -270,19 +269,16 @@ def assert_tpu_available(
     """
     if not are_asserts_enabled():
         return
-    try:
-        _check_backend_permitted(backend, "tpu")
-    except AssertionError as exc:
-        _raise_chex_error(
-            str(exc),
-            custom_message=custom_message,
-            custom_message_format_vars=custom_message_format_vars,
-            include_default_message=include_default_message,
-            exception_type=exception_type,
-        )
+    raise_chex_boundary(
+        _check_backend_permitted_result(backend, "tpu"),
+        custom_message=custom_message,
+        custom_message_format_vars=custom_message_format_vars,
+        include_default_message=include_default_message,
+        exception_type=exception_type,
+    )
     if _num_devices_available("tpu") < 1:
-        _raise_chex_error(
-            "No TPU devices available.",
+        raise_chex_domain_error(
+            DevicePlacementDomainFault(detail="No TPU devices available."),
             custom_message=custom_message,
             custom_message_format_vars=custom_message_format_vars,
             include_default_message=include_default_message,

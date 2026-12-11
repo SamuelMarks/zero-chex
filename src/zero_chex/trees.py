@@ -6,8 +6,13 @@ import math
 import struct
 from collections.abc import Callable, Sequence
 
-from ml_switcheroo_ir import TensorSpec
+from ml_switcheroo_ir import Err, TensorSpec
 
+from zero_chex._algebra.errors import (
+    PyTreeLeafDomainFault,
+    format_zero_chex_error,
+    raise_chex_domain_error,
+)
 from zero_chex._src.asserts_internal import (
     are_asserts_enabled,
 )
@@ -42,6 +47,7 @@ from zero_chex._src.tree_util import (
     tree_map,
     tree_structure,
 )
+from zero_chex.assertions import _match_single_shape_result, _to_dim_matcher_list
 from zero_chex.types import (
     ArrayProtocol,
     DTypeAttrProtocol,
@@ -53,6 +59,7 @@ from zero_chex.types import (
     ShapeOnlyProtocol,
     SharedMemoryArray,
     SharedMemoryArrayMetadata,
+    TShapeMatcher,
     VariableLeafProtocol,
 )
 
@@ -124,7 +131,7 @@ def _leaf_close(
     s2 = _extract_flat_scalars(l2)
     if not s1 and not s2:
         return bool(l1 == l2)
-    for a, b in zip(s1, s2):
+    for a, b in zip(s1, s2, strict=False):
         if _scalar_is_nan(a) or _scalar_is_nan(b):
             if equal_nan and _scalar_is_nan(a) and _scalar_is_nan(b):
                 continue
@@ -230,7 +237,7 @@ def _leaf_close_ulp(l1: LeafValue, l2: LeafValue, maxulp: int = 1, equal_nan: bo
     if not s1 and not s2:
         return bool(l1 == l2)
     ulp_fn = _float64_ulp_diff if (_is_explicit_64bit_leaf(l1) or _is_explicit_64bit_leaf(l2)) else _float32_ulp_diff
-    for a, b in zip(s1, s2):
+    for a, b in zip(s1, s2, strict=False):
         if _scalar_is_nan(a) or _scalar_is_nan(b):
             if equal_nan and _scalar_is_nan(a) and _scalar_is_nan(b):
                 continue
@@ -274,7 +281,7 @@ def _leaf_equal(l1: LeafValue, l2: LeafValue, strict: bool = False, equal_nan: b
     s1 = _extract_flat_scalars(l1)
     s2 = _extract_flat_scalars(l2)
     if s1 or s2:
-        for a, b in zip(s1, s2):
+        for a, b in zip(s1, s2, strict=False):
             if equal_nan and _scalar_is_nan(a) and _scalar_is_nan(b):
                 continue
             if isinstance(a, bool) != isinstance(b, bool):
@@ -305,13 +312,13 @@ def _both_leaves_identical_nans(
     if (
         _get_shape(l1) != _get_shape(l2)
         or not s1
-        or not any(_scalar_is_nan(a) and _scalar_is_nan(b) for a, b in zip(s1, s2))
+        or not any(_scalar_is_nan(a) and _scalar_is_nan(b) for a, b in zip(s1, s2, strict=False))
     ):
         return False
     return all(
         (_scalar_is_nan(a) and _scalar_is_nan(b))
         or (equality_comparator is not None and bool(equality_comparator(a, b)))
-        for a, b in zip(s1, s2)
+        for a, b in zip(s1, s2, strict=False)
     )
 
 
@@ -483,6 +490,49 @@ def assert_tree_no_nones(
             )
 
 
+def assert_tree_shape(
+    tree: PyTree,
+    expected_shape: TShapeMatcher,
+    *,
+    custom_message: str | None = None,
+    custom_message_format_vars: Sequence[Scalar | str] = (),
+    include_default_message: bool = True,
+    exception_type: type[Exception] = AssertionError,
+) -> None:
+    """Assert that every leaf in ``tree`` matches ``expected_shape``.
+
+    Args:
+        tree: The PyTree whose leaf shapes are checked.
+        expected_shape: Expected shape pattern matcher (integers, sets, wildcards, symbolic dims, and ``...``).
+        custom_message: Optional user-supplied error message or format string.
+        custom_message_format_vars: Positional format arguments interpolated into custom_message.
+        include_default_message: Whether to include the default error message alongside custom_message.
+        exception_type: Exception class to raise on failure.
+
+    Raises:
+        ValueError: If ``expected_shape`` contains invalid dimension matcher tokens or multiple ``Ellipsis``.
+        Exception: If any leaf's shape fails to match ``expected_shape``.
+    """
+    if not are_asserts_enabled():
+        return
+    pattern = _to_dim_matcher_list(expected_shape)
+    bindings: dict[str, int] = {}
+    path_leaves, _ = tree_flatten_with_path(tree)
+    for path, leaf in path_leaves:
+        match_res = _match_single_shape_result(_get_shape(leaf), pattern, bindings)
+        if isinstance(match_res, Err):
+            raise_chex_domain_error(
+                PyTreeLeafDomainFault(
+                    path=_format_path(path),
+                    detail=format_zero_chex_error(match_res.error),
+                ),
+                custom_message=custom_message,
+                custom_message_format_vars=custom_message_format_vars,
+                include_default_message=include_default_message,
+                exception_type=exception_type,
+            )
+
+
 def assert_tree_shape_prefix(
     tree: PyTree,
     shape_prefix: Sequence[int],
@@ -636,7 +686,7 @@ def assert_trees_all_equal_comparator(
     path_leaves0, _ = tree_flatten_with_path(trees[0])
     for other_tree in trees[1:]:
         other_leaves = _get_leaves(other_tree)
-        for (path, l1), l2 in zip(path_leaves0, other_leaves):
+        for (path, l1), l2 in zip(path_leaves0, other_leaves, strict=False):
             if ignore_nans and _both_leaves_identical_nans(l1, l2, equality_comparator):
                 continue
             if not equality_comparator(l1, l2):
@@ -795,7 +845,7 @@ def assert_trees_all_equal_dtypes(
     path_leaves0, _ = tree_flatten_with_path(trees[0])
     for other_tree in trees[1:]:
         other_leaves = _get_leaves(other_tree)
-        for (path, l1), l2 in zip(path_leaves0, other_leaves):
+        for (path, l1), l2 in zip(path_leaves0, other_leaves, strict=False):
             inner1 = l1.value if isinstance(l1, VariableLeafProtocol) else l1
             inner2 = l2.value if isinstance(l2, VariableLeafProtocol) else l2
             if isinstance(inner1, MaskedNode) and isinstance(inner2, MaskedNode):
@@ -930,6 +980,7 @@ __all__ = [
     "assert_tree_has_only_ndarrays",
     "assert_tree_no_nans",
     "assert_tree_no_nones",
+    "assert_tree_shape",
     "assert_tree_shape_prefix",
     "assert_tree_shape_suffix",
     "assert_trees_all_close",

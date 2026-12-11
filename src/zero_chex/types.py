@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import builtins
 import dataclasses
 import math
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from typing import ClassVar, Protocol, Union, runtime_checkable
+from types import EllipsisType
+from typing import ClassVar, Protocol, TypeAlias, Union, runtime_checkable
 
 import zero_jax.numpy as jnp
 from ml_switcheroo_compiler.core.dtype import DType as CompilerDType
@@ -21,6 +21,8 @@ from zero_grain.record import Record, RecordMetadata
 from zero_grain.shared_memory_array import SharedMemoryArray, SharedMemoryArrayMetadata
 from zero_jax.numpy import ndarray as JaxNdarray
 from zero_jax.sharding import NamedSharding, SingleDeviceSharding
+from zero_optax import MaskedNode, OptState
+from zero_optax.base import _OptStateDataclassBase
 from zero_orbax.core import GlobalArraySharding, SerializedArray
 
 
@@ -33,10 +35,8 @@ class TaylorScalarProtocol(Protocol):
         ...
 
 
-Scalar = Union[int, float, complex, bool]
-NestedScalarSequence = Sequence[Union[Scalar, "NestedScalarSequence"]]
-builtins.ellipsis = type(Ellipsis)
-from builtins import ellipsis as EllipsisType  # noqa: E402
+Scalar: TypeAlias = int | float | complex | bool
+NestedScalarSequence: TypeAlias = Sequence[Union[Scalar, "NestedScalarSequence"]]
 
 
 @runtime_checkable
@@ -268,11 +268,11 @@ class DataclassInstanceProtocol(Protocol):
 class MappableDataclassProtocol(Protocol):
     """Protocol for dataclasses registered with mappable dictionary-like access."""
 
-    def __chex_mappable_fields__(self) -> tuple[str, ...]:
+    def chex_mappable_fields(self) -> tuple[str, ...]:
         """Return the ordered tuple of field names in the dataclass."""
         ...
 
-    def __chex_field_values__(self) -> tuple[PyTree, ...]:
+    def chex_field_values(self) -> tuple[PyTree, ...]:
         """Return the ordered tuple of field values in the dataclass."""
         ...
 
@@ -420,7 +420,7 @@ def _flatten_nested_data(
             flat_arr, _ = _flatten_nested_data(nested)
             return flat_arr, tuple(int(d) for d in data.shape)
     if isinstance(data, CompilerTensor):
-        raw_arr = data.__array__().tolist()
+        raw_arr = data.to_backend_array().tolist()
         if isinstance(raw_arr, (int, float, complex, bool)):
             return [raw_arr], tuple(int(d) for d in data.shape)
         if isinstance(raw_arr, Sequence):
@@ -540,18 +540,13 @@ class ZeroArray:
             )
         )
         raw_nested = self.tolist()
-        jax_arr: JaxNdarray = jnp.asarray(raw_nested, dtype=dt_str)
-        if jax_arr.shape != self._shape:
-            jax_arr = jax_arr.reshape(self._shape)
-        return jax_arr
-
-    def __jax_array__(self) -> JaxNdarray:
-        """Return the zero_jax.numpy.ndarray representation for JAX interoperability.
-
-        Returns:
-            Converted zero_jax.numpy.ndarray.
-        """
-        return self.to_jax_array()
+        raw_jax_arr = jnp.asarray(raw_nested, dtype=dt_str)
+        assert isinstance(raw_jax_arr, JaxNdarray)
+        if raw_jax_arr.shape != self._shape:
+            reshaped_arr = raw_jax_arr.reshape(self._shape)
+            assert isinstance(reshaped_arr, JaxNdarray)
+            return reshaped_arr
+        return raw_jax_arr
 
     @classmethod
     def from_tensor_spec(
@@ -772,13 +767,13 @@ class ZeroArray:
         return f"ZeroArray(shape={self._shape}, dtype={self._dtype!r}, data={self._flat!r})"
 
 
-DictKey = Union[str, int, tuple[Union[str, int], ...]]
-CustomNodeType = Union[
-    type[MappableDataclassProtocol],
-    type[DataclassInstanceProtocol],
-    type[NamedTuplePyTreeProtocol],
-    type[StateMappingProtocol],
-]
+DictKey: TypeAlias = str | int | tuple[str | int, ...]
+CustomNodeType: TypeAlias = (
+    type[MappableDataclassProtocol]
+    | type[DataclassInstanceProtocol]
+    | type[NamedTuplePyTreeProtocol]
+    | type[StateMappingProtocol]
+)
 
 
 class PyTreeDef:
@@ -908,117 +903,114 @@ class ChexifyChecks:
     nan: frozenset[str] = frozenset({"nan"})
     index: frozenset[str] = frozenset({"index"})
     div: frozenset[str] = frozenset({"div"})
-    float: frozenset[str] = frozenset({"nan", "div"})
-    automatic: frozenset[str] = frozenset({"nan", "index", "div"})
-    all: frozenset[str] = frozenset({"user", "nan", "index", "div"})
+    float: frozenset[str] = nan | div
+    automatic: frozenset[str] = nan | index | div
+    all: frozenset[str] = user | nan | index | div
 
 
-Array = Union[
-    ZeroArray,
-    CompilerTensor,
-    JaxNdarray,
-    SerializedArray,
-    ArrayProtocol,
-    ShapeOnlyProtocol,
-    TensorSpec,
-    LogicalNode,
-]
-ArrayBatched = Array
-ArrayDevice = Array
-ArrayNumpy = Array
-ArraySharded = Union[ZeroArray, ShardingAttrProtocol, Array]
-Numeric = Union[
-    Array,
-    FlaxVariable[Union[CompilerTensor, JaxNdarray, ZeroArray, Scalar]],
-    FlaxOptState[Union[CompilerTensor, JaxNdarray, ZeroArray, Scalar]],
-    FlaxOptVariable[Union[CompilerTensor, JaxNdarray, ZeroArray, Scalar]],
-    VariableLeafProtocol,
-    SharedMemoryArray,
-    SharedMemoryArrayMetadata,
-    Scalar,
-    TaylorScalarProtocol,
-    SymInt,
-    SymNode,
-]
-Shape = Union[Sequence[int], TensorShape]
-ArrayDType = Union[DType, CompilerDType, DTypeLikeProtocol, str, type[Scalar], type[str]]
-PRNGKey = Union[tuple[int, int], Array]
-LeafValue = Union[
-    Numeric,
-    "MaskedNode",
-    str,
-    None,
-    DeviceProtocol,
-    DevicesMethodProtocol,
-    ShardingAttrProtocol,
-    DTypeAttrProtocol,
-    OptStateLeafProtocol,
-    DataclassInstanceProtocol,
-    ToListProtocol,
-]
+Array: TypeAlias = (
+    ZeroArray
+    | CompilerTensor
+    | JaxNdarray
+    | SerializedArray
+    | ArrayProtocol
+    | ShapeOnlyProtocol
+    | TensorSpec
+    | LogicalNode
+)
+ArrayBatched: TypeAlias = Array
+ArrayDevice: TypeAlias = Array
+ArrayNumpy: TypeAlias = Array
+ArraySharded: TypeAlias = ZeroArray | ShardingAttrProtocol | Array
+Numeric: TypeAlias = (
+    Array
+    | FlaxVariable[CompilerTensor | JaxNdarray | ZeroArray | Scalar]
+    | FlaxOptState[CompilerTensor | JaxNdarray | ZeroArray | Scalar]
+    | FlaxOptVariable[CompilerTensor | JaxNdarray | ZeroArray | Scalar]
+    | VariableLeafProtocol
+    | SharedMemoryArray
+    | SharedMemoryArrayMetadata
+    | Scalar
+    | TaylorScalarProtocol
+    | SymInt
+    | SymNode
+)
+Shape: TypeAlias = Sequence[int] | TensorShape
+ArrayDType: TypeAlias = DType | CompilerDType | DTypeLikeProtocol | str | type[Scalar] | type[str]
+PRNGKey: TypeAlias = tuple[int, int] | Array
+LeafValue: TypeAlias = (
+    Numeric
+    | MaskedNode
+    | str
+    | None
+    | DeviceProtocol
+    | DevicesMethodProtocol
+    | ShardingAttrProtocol
+    | DTypeAttrProtocol
+    | OptStateLeafProtocol
+    | DataclassInstanceProtocol
+    | ToListProtocol
+)
 
-ArrayTree = Union[
+ArrayTree: TypeAlias = Union[
     LeafValue,
     Iterable["ArrayTree"],
     Mapping[DictKey, "ArrayTree"],
     FrozenDict,
     FlaxState,
     Record["ArrayTree"],
-    "_OptStateDataclassBase",
-    "OptState",
+    _OptStateDataclassBase,
+    OptState,
     MappableDataclassProtocol,
     DataclassInstanceProtocol,
     NamedTuplePyTreeProtocol,
     StateMappingProtocol,
 ]
-ArrayDeviceTree = Union[
+ArrayDeviceTree: TypeAlias = Union[
     LeafValue,
     Iterable["ArrayDeviceTree"],
     Mapping[DictKey, "ArrayDeviceTree"],
     FrozenDict,
     FlaxState,
     Record["ArrayDeviceTree"],
-    "_OptStateDataclassBase",
-    "OptState",
+    _OptStateDataclassBase,
+    OptState,
     MappableDataclassProtocol,
     DataclassInstanceProtocol,
     NamedTuplePyTreeProtocol,
     StateMappingProtocol,
 ]
-ArrayNumpyTree = Union[
+ArrayNumpyTree: TypeAlias = Union[
     LeafValue,
     Iterable["ArrayNumpyTree"],
     Mapping[DictKey, "ArrayNumpyTree"],
     FrozenDict,
     FlaxState,
     Record["ArrayNumpyTree"],
-    "_OptStateDataclassBase",
-    "OptState",
+    _OptStateDataclassBase,
+    OptState,
     MappableDataclassProtocol,
     DataclassInstanceProtocol,
     NamedTuplePyTreeProtocol,
     StateMappingProtocol,
 ]
-PyTree = Union[
+PyTree: TypeAlias = Union[
     LeafValue,
     Iterable["PyTree"],
     Mapping[DictKey, "PyTree"],
     FrozenDict,
     FlaxState,
     Record["PyTree"],
-    "_OptStateDataclassBase",
-    "OptState",
+    _OptStateDataclassBase,
+    OptState,
     MappableDataclassProtocol,
     DataclassInstanceProtocol,
     NamedTuplePyTreeProtocol,
     StateMappingProtocol,
 ]
 
-from zero_optax import MaskedNode, OptState  # noqa: E402
-from zero_optax.base import _OptStateDataclassBase  # noqa: E402
-
-TDimMatcher = Union[int, set[int], tuple[int, ...], str, EllipsisType, None]
-TShapeMatcher = Sequence[TDimMatcher]
+TDimMatcher: TypeAlias = int | set[int] | tuple[int, ...] | str | EllipsisType | None
+TShapeMatcher: TypeAlias = Sequence[TDimMatcher]
 
 
 def is_scalar(val: PyTree) -> bool:

@@ -1,11 +1,13 @@
-"""Check API compliance against ml-ecosystem-snapshots v0.0.5, CHEX_TODO.md, SEMANTIC_PLAN.md, and TODO_PLAN.md."""
+"""Check API compliance against ml-ecosystem-snapshots v0.0.9, CHEX_TODO.md, and SEMANTIC_PLAN.md."""
 
 from __future__ import annotations
 
+import inspect
 import os
 import re
 import sys
 
+sys.path.extend(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")) for _ in (0,))
 sys.path.extend(
     os.path.abspath(os.path.join(os.path.dirname(__file__), "..", rel_path))
     for rel_path in (
@@ -15,15 +17,13 @@ sys.path.extend(
         "../zero-grain/src",
         "../zero-optax/src",
         "../zero-orbax/src",
-        "../ml-switcheroo-ir/src",
-        "../ml-switcheroo-compiler/src",
     )
 )
 
-from ml_ecosystem_snapshots import extract_snapshot
 from ml_ecosystem_snapshots.frameworks.chex import CANONICAL_CHEX_OPS
 
 import zero_chex
+from scripts.check_api_parity import extract_proven_chex_snapshot_names
 
 
 def _parse_chex_todo(path: str = "CHEX_TODO.md") -> list[tuple[str, bool]]:
@@ -80,7 +80,7 @@ def check_compliance(
     todo_path: str = "CHEX_TODO.md",
     plan_path: str = "SEMANTIC_PLAN.md",
 ) -> tuple[int, int, list[str]]:
-    """Validate that all API targets in ml-ecosystem-snapshots v0.0.5, CHEX_TODO.md, and SEMANTIC_PLAN.md exist.
+    """Validate that all API targets in ml-ecosystem-snapshots v0.0.9, CHEX_TODO.md, and SEMANTIC_PLAN.md exist.
 
     Args:
         todo_path: Path to CHEX_TODO.md.
@@ -93,12 +93,10 @@ def check_compliance(
     semantic_items = _parse_semantic_plan(plan_path)
 
     exported_set = set(zero_chex.__all__)
-    zero_members = vars(zero_chex)
+    zero_members = dict(inspect.getmembers(zero_chex))
     missing: list[str] = []
 
-    snap_envelope = extract_snapshot("chex")
-    snapshot_items = snap_envelope["categories"].get("array", [])
-    snapshot_names = {item["api_path"].split(".", 1)[1] for item in snapshot_items if "." in item["api_path"]}
+    snapshot_names = extract_proven_chex_snapshot_names()
     canonical_names = {spec.name for spec in CANONICAL_CHEX_OPS}
 
     minimum_snapshot_apis = sorted(snapshot_names | canonical_names)
@@ -107,7 +105,7 @@ def check_compliance(
 
     for symbol_name in minimum_snapshot_apis:
         assert symbol_name in exported_set and symbol_name in zero_members, (
-            f"Missing zero_chex.{symbol_name} (ml-ecosystem-snapshots v0.0.5)"
+            f"Missing zero_chex.{symbol_name} (ml-ecosystem-snapshots v0.0.9)"
         )
         implemented += 1
 

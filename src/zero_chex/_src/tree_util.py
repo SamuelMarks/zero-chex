@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from typing import Protocol, TypeVar, Union
+from typing import Protocol, TypeAlias, TypeGuard, TypeVar
 
 import zero_jax.tree_util as jax_tree_util
 from ml_switcheroo_ir import LogicalNode, SymInt, SymNode, TensorSpec
-from typing_extensions import TypeGuard
 
+from zero_chex._algebra.witnesses import pytree_leaves_all
 from zero_chex._src.asserts_internal import extract_flat_scalars as _extract_flat_scalars
 from zero_chex.types import (
     ArrayProtocol,
@@ -38,10 +38,10 @@ from zero_chex.types import (
     _OptStateDataclassBase,
 )
 
-CustomDataclassInstance = Union[MappableDataclassProtocol, DataclassInstanceProtocol]
-CustomDataclassType = Union[type[MappableDataclassProtocol], type[DataclassInstanceProtocol]]
-FlattenFn = Callable[[CustomDataclassInstance], tuple[tuple[PyTree, ...], tuple[str, ...]]]
-UnflattenFn = Callable[[tuple[str, ...], Sequence[PyTree]], PyTree]
+CustomDataclassInstance: TypeAlias = MappableDataclassProtocol | DataclassInstanceProtocol
+CustomDataclassType: TypeAlias = type[MappableDataclassProtocol] | type[DataclassInstanceProtocol]
+FlattenFn: TypeAlias = Callable[[CustomDataclassInstance], tuple[tuple[PyTree, ...], tuple[str, ...]]]
+UnflattenFn: TypeAlias = Callable[[tuple[str, ...], Sequence[PyTree]], PyTree]
 
 
 class TreeMapCallable(Protocol):
@@ -125,9 +125,14 @@ def _lookup_custom_pytree_node(
             """
             keyed_children, aux = jax_fwk(obj)
             _EXTERNAL_AUX_CACHE[cls] = aux
-            vals = tuple(child for _, child in keyed_children)
-            keys = tuple(k.name if isinstance(k, jax_tree_util.GetAttrKey) else str(k) for k, _ in keyed_children)
-            return vals, keys
+            vals_list: list[PyTree] = []
+            keys_list: list[str] = []
+            for entry in keyed_children:
+                assert isinstance(entry, tuple) and len(entry) == 2
+                raw_k, raw_child = entry
+                keys_list.append(str(raw_k.name) if isinstance(raw_k, jax_tree_util.GetAttrKey) else str(raw_k))
+                vals_list.append(raw_child)
+            return tuple(vals_list), tuple(keys_list)
 
         def _ufwk_adapter(keys: tuple[str, ...], children: Sequence[PyTree]) -> PyTree:
             """Adapt zero_jax unflatten_func to zero_chex UnflattenFn signature.
@@ -332,10 +337,11 @@ def tree_flatten_with_path(
                 children_vals, field_names = flatten_fn(node)
             else:
                 assert isinstance(node, MappableDataclassProtocol)
-                field_names = node.__chex_mappable_fields__()
-                children_vals = node.__chex_field_values__()
+                field_names = node.chex_mappable_fields()
+                children_vals = node.chex_field_values()
             child_defs = tuple(
-                _visit(child_val, path + (field_name,)) for field_name, child_val in zip(field_names, children_vals)
+                _visit(child_val, path + (field_name,))
+                for field_name, child_val in zip(field_names, children_vals, strict=False)
             )
             return PyTreeDef(
                 node_type="custom",
@@ -350,7 +356,8 @@ def tree_flatten_with_path(
                 nt_fields = tuple(node._fields)
                 nt_values = tuple(node)
                 child_defs = tuple(
-                    _visit(child_val, path + (field_name,)) for field_name, child_val in zip(nt_fields, nt_values)
+                    _visit(child_val, path + (field_name,))
+                    for field_name, child_val in zip(nt_fields, nt_values, strict=False)
                 )
                 return PyTreeDef(
                     node_type="namedtuple",
@@ -478,7 +485,7 @@ def tree_unflatten(treedef: PyTreeDef, leaves: Iterable[LeafValue]) -> PyTree:
         if current_def.node_type == "tuple":
             return built_children
         if current_def.node_type == "dict":
-            return dict(zip(current_def.keys, built_children))
+            return dict(zip(current_def.keys, built_children, strict=False))
         if current_def.node_type in ("namedtuple", "state_mapping", "custom") and current_def.custom_cls is not None:
             custom_cls = current_def.custom_cls
             if _is_namedtuple_cls(custom_cls):
@@ -489,10 +496,12 @@ def tree_unflatten(treedef: PyTreeDef, leaves: Iterable[LeafValue]) -> PyTree:
                     _, unflatten_fn = custom_entry
                     str_keys = tuple(str(k) for k in current_def.keys)
                     return unflatten_fn(str_keys, built_children)
-                kwargs = {str(k): child_val for k, child_val in zip(current_def.keys, built_children)}
+                kwargs = {str(k): child_val for k, child_val in zip(current_def.keys, built_children, strict=False)}
                 return custom_cls(**kwargs)
             assert _is_state_mapping_cls(custom_cls)
-            return custom_cls({str(k): child_val for k, child_val in zip(current_def.keys, built_children)})
+            return custom_cls(
+                {str(k): child_val for k, child_val in zip(current_def.keys, built_children, strict=False)}
+            )
         raise ValueError(f"Unknown PyTreeDef node_type: {current_def.node_type!r}")
 
     return _build(treedef)
@@ -526,8 +535,23 @@ def tree_map(
             if other_def != treedef:
                 raise ValueError(f"PyTree structure mismatch in tree_map: expected {treedef!r}, got {other_def!r}.")
             rest_leaves.append(other_l)
-        mapped_leaves = [fn(*leaf_group) for leaf_group in zip(leaves0, *rest_leaves)]
+        mapped_leaves = [fn(*leaf_group) for leaf_group in zip(leaves0, *rest_leaves, strict=False)]
     return tree_unflatten(treedef, mapped_leaves)
+
+
+def _leaf_is_truthy(leaf: LeafValue) -> bool:
+    """Evaluate truthiness of a single PyTree leaf or inner Variable value.
+
+    Args:
+        leaf: Single PyTree leaf value.
+
+    Returns:
+        True if the leaf (or every scalar in an array leaf) is truthy.
+    """
+    inner = leaf.value if isinstance(leaf, VariableLeafProtocol) else leaf
+    if isinstance(inner, (ArrayProtocol, SerializedArray)):
+        return all(bool(x) for x in _extract_flat_scalars(inner))
+    return bool(inner)
 
 
 def tree_all(tree: PyTree) -> bool:
@@ -539,14 +563,7 @@ def tree_all(tree: PyTree) -> bool:
     Returns:
         True if every leaf is truthy, False otherwise.
     """
-    for leaf in tree_leaves(tree):
-        inner = leaf.value if isinstance(leaf, VariableLeafProtocol) else leaf
-        if isinstance(inner, (ArrayProtocol, SerializedArray)):
-            if not all(bool(x) for x in _extract_flat_scalars(inner)):
-                return False
-        elif not bool(inner):
-            return False
-    return True
+    return pytree_leaves_all(tree_leaves(tree), _leaf_is_truthy)
 
 
 __all__ = [

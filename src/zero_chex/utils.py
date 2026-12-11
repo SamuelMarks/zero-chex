@@ -9,9 +9,7 @@ import itertools
 import math
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from typing import Optional, TypeVar, Union, overload
-
-from typing_extensions import ParamSpec
+from typing import ParamSpec, TypeAlias, TypeVar, overload
 
 from zero_chex._src.asserts_internal import get_err_regex
 from zero_chex.types import PyTree
@@ -20,8 +18,8 @@ P = ParamSpec("P")
 R = TypeVar("R")
 T = TypeVar("T")
 
-DimSizeValue = Union[int, None]
-DimInputSpec = Union[int, None, Sequence[Union[int, None]]]
+DimSizeValue: TypeAlias = int | None
+DimInputSpec: TypeAlias = int | None | Sequence[int | None]
 
 
 class _DimLetterDescriptor:
@@ -112,7 +110,7 @@ def _tokenize_dim_pattern(key: str) -> list[str]:
     return tokens
 
 
-class Dimensions(collections.abc.Mapping[str, tuple[Optional[int], ...]]):
+class Dimensions(collections.abc.Mapping[str, tuple[int | None, ...]]):
     """Symbolic dimension size dictionary supporting compact string shape expressions.
 
     A Dimensions mapping stores single-character dimension sizes (e.g., B=2, T=4, N=8)
@@ -131,13 +129,13 @@ class Dimensions(collections.abc.Mapping[str, tuple[Optional[int], ...]]):
     F = _DimLetterDescriptor("F")
     G = _DimLetterDescriptor("G")
     H = _DimLetterDescriptor("H")
-    I = _DimLetterDescriptor("I")  # noqa: E741
+    I = _DimLetterDescriptor("I")
     J = _DimLetterDescriptor("J")
     K = _DimLetterDescriptor("K")
     L = _DimLetterDescriptor("L")
     M = _DimLetterDescriptor("M")
     N = _DimLetterDescriptor("N")
-    O = _DimLetterDescriptor("O")  # noqa: E741
+    O = _DimLetterDescriptor("O")
     P = _DimLetterDescriptor("P")
     Q = _DimLetterDescriptor("Q")
     R = _DimLetterDescriptor("R")
@@ -160,7 +158,7 @@ class Dimensions(collections.abc.Mapping[str, tuple[Optional[int], ...]]):
     i = _DimLetterDescriptor("i")
     j = _DimLetterDescriptor("j")
     k = _DimLetterDescriptor("k")
-    l = _DimLetterDescriptor("l")  # noqa: E741
+    l = _DimLetterDescriptor("l")
     m = _DimLetterDescriptor("m")
     n = _DimLetterDescriptor("n")
     o = _DimLetterDescriptor("o")
@@ -318,7 +316,7 @@ class Dimensions(collections.abc.Mapping[str, tuple[Optional[int], ...]]):
             raise TypeError(f"Invalid dimension value type: {type(value).__name__}")
         if len(tokens) != len(value_seq):
             raise ValueError(f"Key {key!r} and value {value_seq!r} must have the same length.")
-        for tok, v in zip(tokens, value_seq):
+        for tok, v in zip(tokens, value_seq, strict=False):
             if tok == "*":
                 continue
             if tok.isdigit():

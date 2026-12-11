@@ -6,12 +6,11 @@ import functools
 import unittest
 from collections.abc import Callable, Sequence
 from enum import Enum
-from typing import Generic, Protocol, TypeVar, Union, overload, runtime_checkable
+from typing import Generic, ParamSpec, Protocol, TypeAlias, TypeGuard, TypeVar, overload, runtime_checkable
 
 import zero_jax
 from ml_switcheroo_compiler.core.device import Device as CompilerDevice
 from ml_switcheroo_compiler.core.tensor import TensorConfig as CompilerTensorConfig
-from typing_extensions import ParamSpec, TypeGuard
 
 from zero_chex._src.asserts_internal import (
     RUNTIME_STATE as _STATE,
@@ -35,7 +34,7 @@ P = ParamSpec("P")
 R = TypeVar("R")
 R_co = TypeVar("R_co", covariant=True)
 TInstance = TypeVar("TInstance")
-VariantKwargValue = Union[bool, int, str, Sequence[int], Sequence[str], Device, None]
+VariantKwargValue: TypeAlias = bool | int | str | Sequence[int] | Sequence[str] | Device | None
 
 
 @runtime_checkable
@@ -544,9 +543,12 @@ class VariantsTestMethodWrapper(Generic[P, R]):
         Returns:
             A BoundVariantsTestMethod callable or self.
         """
+        import types
+
+        _ = owner
         if instance is None:
             return self
-        bound_func: BoundMethodProtocol[R] = self._func.__get__(instance, owner)
+        bound_func: BoundMethodProtocol[R] = types.MethodType(self._func, instance)
         return BoundVariantsTestMethod(bound_func, self, instance)
 
 

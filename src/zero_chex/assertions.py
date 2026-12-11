@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from typing import Union
+from typing import TypeAlias, TypeGuard, Union
 
-from ml_switcheroo_ir import ShapeMismatchError, broadcast_shapes
-from typing_extensions import TypeGuard
+from ml_switcheroo_ir import Err, Ok, Result, ShapeMismatchError, broadcast_shapes
 
+from zero_chex._algebra.errors import (
+    AxisDimensionDomainFault,
+    ShapeRankDomainFault,
+    ZeroChexDomainError,
+    raise_chex_boundary,
+    raise_chex_domain_error,
+)
+from zero_chex._algebra.identifiers import validate_axis_index
 from zero_chex._src.asserts_internal import (
     are_asserts_enabled,
 )
@@ -300,19 +307,24 @@ def assert_axis_dimension_comparator(
     if not are_asserts_enabled():
         return
     shape = _get_shape(tensor)
-    if axis >= len(shape) or axis < -len(shape):
-        _raise_chex_error(
-            f"Axis {axis} out of bounds for tensor of rank {len(shape)}.",
+    canon_axis = int(
+        raise_chex_boundary(
+            validate_axis_index(axis, len(shape)),
             custom_message=custom_message,
             custom_message_format_vars=custom_message_format_vars,
             include_default_message=include_default_message,
             exception_type=exception_type,
         )
-    dim = shape[axis]
+    )
+    dim = shape[canon_axis]
     if not pass_fn(dim):
-        detail = f" ({error_string})" if error_string else ""
-        _raise_chex_error(
-            f"Expected tensor to have dimension{detail} on axis {axis} but got {dim}.",
+        raise_chex_domain_error(
+            AxisDimensionDomainFault(
+                axis=axis,
+                ndim=len(shape),
+                actual_dim=dim,
+                expected_desc=error_string,
+            ),
             custom_message=custom_message,
             custom_message_format_vars=custom_message_format_vars,
             include_default_message=include_default_message,
@@ -595,7 +607,7 @@ def assert_equal_shape(
                     include_default_message=include_default_message,
                     exception_type=exception_type,
                 )
-            for d, expected_val in zip(dim_list, expected_dims):
+            for d, expected_val in zip(dim_list, expected_dims, strict=False):
                 if st[d] != expected_val:
                     _raise_chex_error(
                         f"Dimension {d} mismatch: expected {expected_val}, got {st[d]}.",
@@ -799,7 +811,7 @@ def assert_rank(
                 raise ValueError(
                     f"Length of inputs ({len(items_list)}) != length of expected_ranks ({len(expected_ranks)})."
                 )
-            for item, spec in zip(items_list, expected_ranks):
+            for item, spec in zip(items_list, expected_ranks, strict=False):
                 if not _match_single_rank(_get_rank(item), spec):
                     _raise_chex_error(
                         f"Rank {_get_rank(item)} does not match expected {spec}.",
@@ -871,27 +883,35 @@ def _dim_matches(
     return False
 
 
-def _match_single_shape(
+def _match_single_shape_result(
     actual_shape: tuple[int, ...],
     pattern: TShapeMatcher,
     bindings: dict[str, int] | None = None,
-) -> None:
-    """Validate that actual_shape matches a single shape matcher pattern.
+) -> Result[ZeroChexDomainError, None]:
+    """Purely validate that ``actual_shape`` matches a single shape matcher pattern.
 
     Args:
         actual_shape: Tuple of integer dimensions from the array.
         pattern: Sequence of dimension matchers (supporting at most one Ellipsis).
         bindings: Optional dictionary tracking symbolic dimension bindings.
 
+    Returns:
+        ``Ok(None)`` if ``actual_shape`` matches ``pattern``, else ``Err(ShapeRankDomainFault)``.
+
     Raises:
         ValueError: If pattern contains more than one Ellipsis.
-        AssertionError: If actual_shape does not match pattern.
     """
     pat_tuple = tuple(pattern)
     if pat_tuple == ():
         if actual_shape != ():
-            raise AssertionError(f"Expected scalar shape (), got {actual_shape}.")
-        return
+            return Err(
+                ShapeRankDomainFault(
+                    actual_shape=actual_shape,
+                    expected_pattern="()",
+                    operation=f"Expected scalar shape (), got {actual_shape}.",
+                )
+            )
+        return Ok(None)
 
     ellipsis_indices = [i for i, tok in enumerate(pat_tuple) if tok is Ellipsis]
     if len(ellipsis_indices) > 1:
@@ -902,21 +922,52 @@ def _match_single_shape(
         prefix_pat = pat_tuple[:ell_idx]
         suffix_pat = pat_tuple[ell_idx + 1 :]
         if len(actual_shape) < len(prefix_pat) + len(suffix_pat):
-            raise AssertionError(f"Shape {actual_shape} is shorter than pattern {pat_tuple!r}.")
-        for a, m in zip(actual_shape[: len(prefix_pat)], prefix_pat):
+            return Err(
+                ShapeRankDomainFault(
+                    actual_shape=actual_shape,
+                    expected_pattern=repr(pat_tuple),
+                    operation=f"Shape {actual_shape} is shorter than pattern {pat_tuple!r}.",
+                )
+            )
+        for a, m in zip(actual_shape[: len(prefix_pat)], prefix_pat, strict=False):
             if not _dim_matches(a, m, bindings):
-                raise AssertionError(f"Shape {actual_shape} prefix does not match pattern {pat_tuple!r}.")
+                return Err(
+                    ShapeRankDomainFault(
+                        actual_shape=actual_shape,
+                        expected_pattern=repr(pat_tuple),
+                        operation=f"Shape {actual_shape} prefix does not match pattern {pat_tuple!r}.",
+                    )
+                )
         if suffix_pat:
-            for a, m in zip(actual_shape[-len(suffix_pat) :], suffix_pat):
+            for a, m in zip(actual_shape[-len(suffix_pat) :], suffix_pat, strict=False):
                 if not _dim_matches(a, m, bindings):
-                    raise AssertionError(f"Shape {actual_shape} suffix does not match pattern {pat_tuple!r}.")
-        return
+                    return Err(
+                        ShapeRankDomainFault(
+                            actual_shape=actual_shape,
+                            expected_pattern=repr(pat_tuple),
+                            operation=f"Shape {actual_shape} suffix does not match pattern {pat_tuple!r}.",
+                        )
+                    )
+        return Ok(None)
 
     if len(actual_shape) != len(pat_tuple):
-        raise AssertionError(f"Shape {actual_shape} rank does not match expected pattern {pat_tuple!r}.")
-    for a, m in zip(actual_shape, pat_tuple):
+        return Err(
+            ShapeRankDomainFault(
+                actual_shape=actual_shape,
+                expected_pattern=repr(pat_tuple),
+                operation=f"Shape {actual_shape} rank does not match expected pattern {pat_tuple!r}.",
+            )
+        )
+    for a, m in zip(actual_shape, pat_tuple, strict=False):
         if not _dim_matches(a, m, bindings):
-            raise AssertionError(f"Shape {actual_shape} does not match expected pattern {pat_tuple!r}.")
+            return Err(
+                ShapeRankDomainFault(
+                    actual_shape=actual_shape,
+                    expected_pattern=repr(pat_tuple),
+                    operation=f"Shape {actual_shape} does not match expected pattern {pat_tuple!r}.",
+                )
+            )
+    return Ok(None)
 
 
 def _is_multi_shape_sequence(
@@ -998,40 +1049,49 @@ def assert_shape(
         return
     resolved_shapes: TShapeMatcher | Sequence[TShapeMatcher] = () if expected_shapes is None else expected_shapes
     bindings: dict[str, int] = {}
-    try:
-        if _is_pytree_container(inputs):
-            items_list = (
-                list(inputs)
-                if isinstance(inputs, (list, tuple)) and not isinstance(inputs, NamedTuplePyTreeProtocol)
-                else tree_leaves(inputs)
-            )
-            if _is_multi_shape_sequence(resolved_shapes):
-                if len(items_list) != len(resolved_shapes):
-                    raise ValueError(
-                        f"Length of inputs ({len(items_list)}) != length of expected_shapes ({len(resolved_shapes)})."
-                    )
-                for item, pat in zip(items_list, resolved_shapes):
-                    _match_single_shape(_get_shape(item), _to_dim_matcher_list(pat), bindings)
-                return
-            single_pat = _to_dim_matcher_list(resolved_shapes)
-            for item in items_list:
-                _match_single_shape(_get_shape(item), single_pat, bindings)
-            return
-
-        single_pattern = _to_dim_matcher_list(resolved_shapes)
-        _match_single_shape(_get_shape(inputs), single_pattern, bindings)
-    except AssertionError as exc:
-        _raise_chex_error(
-            str(exc),
-            custom_message=custom_message,
-            custom_message_format_vars=custom_message_format_vars,
-            include_default_message=include_default_message,
-            exception_type=exception_type,
+    if _is_pytree_container(inputs):
+        items_list = (
+            list(inputs)
+            if isinstance(inputs, (list, tuple)) and not isinstance(inputs, NamedTuplePyTreeProtocol)
+            else tree_leaves(inputs)
         )
+        if _is_multi_shape_sequence(resolved_shapes):
+            if len(items_list) != len(resolved_shapes):
+                raise ValueError(
+                    f"Length of inputs ({len(items_list)}) != length of expected_shapes ({len(resolved_shapes)})."
+                )
+            for item, pat in zip(items_list, resolved_shapes, strict=False):
+                raise_chex_boundary(
+                    _match_single_shape_result(_get_shape(item), _to_dim_matcher_list(pat), bindings),
+                    custom_message=custom_message,
+                    custom_message_format_vars=custom_message_format_vars,
+                    include_default_message=include_default_message,
+                    exception_type=exception_type,
+                )
+            return
+        single_pat = _to_dim_matcher_list(resolved_shapes)
+        for item in items_list:
+            raise_chex_boundary(
+                _match_single_shape_result(_get_shape(item), single_pat, bindings),
+                custom_message=custom_message,
+                custom_message_format_vars=custom_message_format_vars,
+                include_default_message=include_default_message,
+                exception_type=exception_type,
+            )
+        return
+
+    single_pattern = _to_dim_matcher_list(resolved_shapes)
+    raise_chex_boundary(
+        _match_single_shape_result(_get_shape(inputs), single_pattern, bindings),
+        custom_message=custom_message,
+        custom_message_format_vars=custom_message_format_vars,
+        include_default_message=include_default_message,
+        exception_type=exception_type,
+    )
 
 
-SingleSizeMatcher = Union[int, set[int], EllipsisType, Sequence[Union[int, set[int], EllipsisType]]]
-SizeSpecElement = Union[SingleSizeMatcher, Sequence[SingleSizeMatcher]]
+SingleSizeMatcher: TypeAlias = int | set[int] | EllipsisType | Sequence[int | set[int] | EllipsisType]
+SizeSpecElement: TypeAlias = Union[SingleSizeMatcher, Sequence[SingleSizeMatcher]]
 
 
 def _match_single_size(
@@ -1104,7 +1164,7 @@ def assert_size(
                     include_default_message=include_default_message,
                     exception_type=exception_type,
                 )
-            for item, spec in zip(items_list, expected_sizes):
+            for item, spec in zip(items_list, expected_sizes, strict=False):
                 if not _match_single_size(_get_size(item), spec):
                     _raise_chex_error(
                         f"Size {_get_size(item)} does not match expected {spec}.",
@@ -1198,7 +1258,7 @@ def assert_type(
                     include_default_message=include_default_message,
                     exception_type=exception_type,
                 )
-            for item, spec in zip(items_list, expected_types):
+            for item, spec in zip(items_list, expected_types, strict=False):
                 if not _match_single_type(item, spec):
                     _raise_chex_error(
                         f"Type {_get_type(item)!r} does not match expected {spec!r}.",

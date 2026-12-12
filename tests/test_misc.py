@@ -1600,8 +1600,83 @@ def test_scripts_verification_suite(tmp_path: pathlib.Path) -> None:
     ):
         assert not check_3rdparty_deps.check_file(str(tmp_path / forbidden_test_fname), is_test_or_script=True)
 
+    import types as std_types
+
+    stub_mod = std_types.ModuleType("stub_module")
+
+    def _ok_importer(name: str) -> std_types.ModuleType:
+        """Return a synthetic module stub for ``name``.
+
+        Args:
+            name: Module identifier requested by the runtime closure check.
+
+        Returns:
+            Loaded module stub.
+        """
+        return std_types.ModuleType(name)
+
+    def _failing_importer(name: str) -> std_types.ModuleType:
+        """Raise ``ModuleNotFoundError`` when ``name == 'zero_jax'``.
+
+        Args:
+            name: Module identifier requested by the runtime closure check.
+
+        Returns:
+            Loaded module stub for non-failing packages.
+
+        Raises:
+            ModuleNotFoundError: When ``name == 'zero_jax'``.
+        """
+        if name == "zero_jax":
+            raise ModuleNotFoundError("No module named 'zero_jax'")
+        return std_types.ModuleType(name)
+
+    assert (
+        check_3rdparty_deps.verify_runtime_import_closure(
+            packages=("zero_chex", "zero_jax"),
+            importer=_ok_importer,
+            loaded_modules={"zero_jax": stub_mod, "zero_grain": None},
+        )
+        == []
+    )
+    assert check_3rdparty_deps.verify_runtime_import_closure(
+        packages=("zero_chex", "zero_jax"),
+        importer=_failing_importer,
+        loaded_modules={"zero_chex": stub_mod},
+    ) == ["Runtime import closure failure for 'zero_jax': No module named 'zero_jax'"]
+    assert check_3rdparty_deps.verify_runtime_import_closure(
+        packages=("zero_chex",),
+        importer=_ok_importer,
+        loaded_modules={"zero_chex": stub_mod, "zero_orbax": stub_mod, "zero_orbax.checkpoint": stub_mod},
+    ) == ["Forbidden transitive runtime module loaded: 'zero_orbax'"]
+    assert check_3rdparty_deps.verify_runtime_import_closure() == []
+    assert "scripts" not in check_3rdparty_deps.STDLIB_MODULES
+    assert "tests" not in check_3rdparty_deps.STDLIB_MODULES
+
+    check_3rdparty_deps.main(
+        ["--verify-runtime-closure", str(rel_import_file)],
+        runtime_closure_checker=lambda: [],
+    )
+    with pytest.raises(AssertionError, match="Runtime import closure failure"):
+        check_3rdparty_deps.main(
+            ["--verify-runtime-closure", str(rel_import_file)],
+            runtime_closure_checker=lambda: ["Runtime import closure failure for 'zero_jax'"],
+        )
+
+    repo_root = pathlib.Path(__file__).resolve().parent.parent
+    pre_commit_cfg = (repo_root / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+    ci_cfg = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    setup_dev_cfg = (repo_root / "setup_dev_env.sh").read_text(encoding="utf-8")
+    assert "./setup_dev_env.sh --exec" in pre_commit_cfg
+    assert "--verify-runtime-closure" in pre_commit_cfg
+    assert "--verify-runtime-closure" in ci_cfg
+    assert "workflow_dispatch:" in ci_cfg
+    assert "typing-extensions" in ci_cfg
+    assert "pip uninstall -y zero-orbax zero-optax zero-grain zero-flax ml-switcheroo" in setup_dev_cfg
+
     # 2. check_api_parity
     assert check_api_parity.load_cached_proven_chex_names(str(tmp_path / "missing_chex_snap.json")) == set()
+    assert len(check_api_parity.load_cached_proven_chex_names(check_api_parity.DEFAULT_CACHED_CHEX_SNAPSHOT)) >= 86
     assert check_api_parity.extract_snapshot_param_names("()") == []
     assert check_api_parity.extract_snapshot_param_names("(a: Tuple[int, int], b=1) -> None") == ["a", "b"]
     assert check_api_parity.extract_snapshot_param_names("(x, /, *, y=2)") == ["x", "y"]

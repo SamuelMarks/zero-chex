@@ -77,12 +77,12 @@ warn_return_any = true
 warn_unused_configs = true
 warn_unreachable = true
 strict_equality = true
-enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
-disable_error_code = ["override"]
-
-[[tool.mypy.overrides]]
-module = ["zero_chex._algebra", "zero_chex._algebra.*", "scripts", "scripts.*"]
 enable_error_code = ["override", "ignore-without-code", "redundant-expr", "truthy-bool"]
+
+[tool.pydantic-mypy]
+init_forbid_extra = true
+init_typed = true
+warn_required_dynamic_aliases = true
 
 [[tool.mypy.overrides]]
 module = ["pytest", "ml_ecosystem_snapshots", "ml_ecosystem_snapshots.*", "ml_switcheroo_compiler", "ml_switcheroo_compiler.*"]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import importlib.resources
 import inspect
 import json
 import os
@@ -32,7 +33,9 @@ from ml_switcheroo_ir import Err
 
 import zero_chex
 
-DEFAULT_CACHED_CHEX_SNAPSHOT: str = os.path.expanduser("~/.cache/ml_ecosystem_snapshots/snapshots/chex_v0.1.92.json")
+DEFAULT_CACHED_CHEX_SNAPSHOT: str = str(
+    importlib.resources.files("ml_ecosystem_snapshots.snapshots").joinpath("chex_v0.1.92.json")
+)
 
 REQUIRED_SUBMODULES: tuple[str, ...] = (
     "assertions",
@@ -133,7 +136,7 @@ def extract_proven_chex_snapshot_names(
     """Extract and hydrate ``ProvenSnapshot[EnvelopeAndHydratedPhase]`` Chex symbol names via v0.0.9 APIs.
 
     Args:
-        cached_snapshot_path: Optional path to a cached ``chex_v0.1.92.json`` snapshot envelope.
+        cached_snapshot_path: Path to the bundled or cached ``chex_v0.1.92.json`` snapshot envelope.
 
     Returns:
         Union of hydrated Chex API symbol names from live ``extract_snapshot("chex")`` and ``cached_snapshot_path``.

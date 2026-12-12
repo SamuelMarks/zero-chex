@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import ast
 import glob
+import importlib
 import os
 import re
 import sys
+import types
+from collections.abc import Callable, Iterable, Mapping
 
 ALLOWED_3RD_PARTY_SRC: frozenset[str] = frozenset(
     {
@@ -57,50 +60,17 @@ BANNED_DUNDER_ATTRS: frozenset[str] = frozenset(
     }
 )
 BANNED_TYPE_NAMES: frozenset[str] = frozenset({"Any", "object", "TYPE_CHECKING"})
-
-STDLIB_MODULES: frozenset[str] = frozenset(
-    set(sys.builtin_module_names)
-    | {
-        "__future__",
-        "abc",
-        "argparse",
-        "ast",
-        "builtins",
-        "collections",
-        "contextlib",
-        "copy",
-        "dataclasses",
-        "enum",
-        "functools",
-        "glob",
-        "importlib",
-        "inspect",
-        "io",
-        "itertools",
-        "json",
-        "math",
-        "numbers",
-        "operator",
-        "os",
-        "pathlib",
-        "re",
-        "shutil",
-        "struct",
-        "subprocess",
-        "sys",
-        "sysconfig",
-        "tempfile",
-        "threading",
-        "time",
-        "traceback",
-        "types",
-        "typing",
-        "unittest",
-        "uuid",
-        "warnings",
-        "weakref",
+FORBIDDEN_PACKAGES_EVERYWHERE: frozenset[str] = frozenset(
+    {
+        "zero_orbax",
+        "zero_optax",
+        "zero_grain",
+        "zero_flax",
+        "ml_switcheroo",
     }
 )
+
+STDLIB_MODULES: frozenset[str] = frozenset(sys.builtin_module_names) | sys.stdlib_module_names | {"__future__"}
 
 
 def _is_overload_node(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
@@ -235,19 +205,63 @@ def collect_python_files(files: list[str] | None = None) -> list[str]:
     return collected
 
 
-def main(argv: list[str] | None = None) -> None:
-    """Run dependency, typing, and docstring checks across target Python files.
+def verify_runtime_import_closure(
+    packages: Iterable[str] = ALLOWED_3RD_PARTY_SRC,
+    importer: Callable[[str], types.ModuleType] = importlib.import_module,
+    loaded_modules: Mapping[str, types.ModuleType | None] | None = None,
+) -> list[str]:
+    """Eagerly import runtime packages and verify zero missing or forbidden transitive modules.
+
+    Args:
+        packages: Allowed runtime package names to import and verify.
+        importer: Module import callable (defaults to ``importlib.import_module``).
+        loaded_modules: Optional module registry mapping to inspect instead of ``sys.modules``.
+
+    Returns:
+        List of human-readable runtime closure violation messages.
+    """
+    violations: list[str] = []
+    for pkg_name in sorted(packages):
+        try:
+            importer(pkg_name)
+        except ImportError as exc:
+            violations.append(f"Runtime import closure failure for '{pkg_name}': {exc}")
+
+    active_modules: Mapping[str, types.ModuleType | None] = sys.modules if loaded_modules is None else loaded_modules
+    forbidden_loaded: set[str] = set()
+    for mod_name, mod_obj in active_modules.items():
+        if mod_obj is None:
+            continue
+        top_pkg = mod_name.split(".", 1)[0]
+        if top_pkg in FORBIDDEN_PACKAGES_EVERYWHERE:
+            forbidden_loaded.add(top_pkg)
+    for forbidden_pkg in sorted(forbidden_loaded):
+        violations.append(f"Forbidden transitive runtime module loaded: '{forbidden_pkg}'")
+    return violations
+
+
+def main(
+    argv: list[str] | None = None,
+    runtime_closure_checker: Callable[[], list[str]] = verify_runtime_import_closure,
+) -> None:
+    """Run dependency, typing, docstring, and optional runtime closure checks across target files.
 
     Args:
         argv: Optional command-line argument list.
+        runtime_closure_checker: Zero-argument callable returning runtime import closure violations.
     """
-    raw_args = argv if argv is not None else sys.argv[1:]
-    files = collect_python_files(raw_args)
+    raw_args = list(argv if argv is not None else sys.argv[1:])
+    verify_closure = "--verify-runtime-closure" in raw_args
+    file_args = [arg for arg in raw_args if arg != "--verify-runtime-closure"]
+    files = collect_python_files(file_args)
     abs_src = os.path.abspath("src")
     for filepath in files:
         abs_fp = os.path.abspath(filepath)
         in_src = os.path.commonpath([abs_fp, abs_src]) == abs_src
         assert check_file(filepath, is_test_or_script=not in_src), f"Check failed for {filepath}"
+    if verify_closure:
+        closure_errors = runtime_closure_checker()
+        assert not closure_errors, "; ".join(closure_errors)
 
 
 if __name__ == "__main__":

@@ -8,13 +8,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-sys.path.extend(
-    os.path.abspath(os.path.join(os.path.dirname(__file__), "..", rel_path))
-    for rel_path in (
-        "src",
-        "../zero-jax/src",
-    )
-)
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from ml_ecosystem_snapshots.frameworks.chex import CANONICAL_CHEX_OPS
 

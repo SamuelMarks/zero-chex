@@ -1668,6 +1668,12 @@ def test_scripts_verification_suite(tmp_path: pathlib.Path) -> None:
     ci_cfg = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     setup_dev_cfg = (repo_root / "setup_dev_env.sh").read_text(encoding="utf-8")
     pyproject_cfg = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    reqs_runtime = (repo_root / "requirements.txt").read_text(encoding="utf-8")
+    reqs_dev = (repo_root / "requirements-dev.txt").read_text(encoding="utf-8")
+    reqs_test = (repo_root / "requirements-test.txt").read_text(encoding="utf-8")
+    zero_jax_wheel_url = (
+        "https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.1/zero_jax-0.12.1-py3-none-any.whl"
+    )
     assert "./setup_dev_env.sh --exec" in pre_commit_cfg
     assert "--verify-runtime-closure" in pre_commit_cfg
     assert "--verify-runtime-closure" in ci_cfg
@@ -1676,6 +1682,27 @@ def test_scripts_verification_suite(tmp_path: pathlib.Path) -> None:
     assert "tags: [ 'v*' ]" in ci_cfg
     assert "softprops/action-gh-release@v3" in ci_cfg
     assert "zero-chex/dist/*-py3-none-any.whl" in ci_cfg
+    assert zero_jax_wheel_url in ci_cfg
+    assert "Checkout zero-jax" not in ci_cfg
+    assert zero_jax_wheel_url in setup_dev_cfg
+    assert f"zero-jax @ {zero_jax_wheel_url}" in reqs_runtime
+    assert f"zero-jax @ {zero_jax_wheel_url}" in reqs_dev
+    assert f"zero-jax @ {zero_jax_wheel_url}" in reqs_test
+    for manifest_text in (reqs_runtime, reqs_dev, reqs_test):
+        assert "git+https://github.com/SamuelMarks/zero-" not in manifest_text
+        for unused_zero_pkg in (
+            "zero-chex",
+            "zero-flax",
+            "zero-grain",
+            "zero-keras",
+            "zero-mlx",
+            "zero-orbax",
+            "zero-optax",
+            "zero-pax",
+            "zero-pytorch",
+            "zero-tensorflow",
+        ):
+            assert unused_zero_pkg not in manifest_text
     assert '"version"' in pyproject_cfg
     assert 'path = "src/zero_chex/__init__.py"' in pyproject_cfg
     assert "hatch-requirements-txt" in pyproject_cfg

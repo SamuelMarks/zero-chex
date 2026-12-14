@@ -60,7 +60,6 @@ convention = "google"
 python_version = "3.10"
 mypy_path = [
     "src",
-    "../zero-jax/src",
 ]
 files = ["src", "tests", "scripts"]
 plugins = ["pydantic.mypy"]
@@ -111,6 +110,7 @@ module = [
     "zero_jax.*",
 ]
 follow_imports = "silent"
+follow_untyped_imports = true
 disallow_any_explicit = false
 
 [[tool.mypy.overrides]]

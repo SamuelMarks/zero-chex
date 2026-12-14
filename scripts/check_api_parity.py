@@ -10,13 +10,7 @@ import os
 import re
 import sys
 
-sys.path.extend(
-    os.path.abspath(os.path.join(os.path.dirname(__file__), "..", rel_path))
-    for rel_path in (
-        "src",
-        "../zero-jax/src",
-    )
-)
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from ml_ecosystem_snapshots import (
     EnvelopeAndHydratedPhase,

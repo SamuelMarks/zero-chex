@@ -7,12 +7,11 @@ import os
 import re
 import sys
 
-sys.path.extend(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")) for _ in (0,))
 sys.path.extend(
     os.path.abspath(os.path.join(os.path.dirname(__file__), "..", rel_path))
     for rel_path in (
+        ".",
         "src",
-        "../zero-jax/src",
     )
 )
 

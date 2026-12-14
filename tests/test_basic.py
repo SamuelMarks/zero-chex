@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from zero_chex import (
+    __version__,
     _src,
     assert_devices_available,
     assert_equal,
@@ -21,6 +22,12 @@ from zero_chex import (
     set_n_cpu_devices,
 )
 from zero_chex._src.asserts_internal import RUNTIME_STATE, num_devices_available
+
+
+def test_package_version() -> None:
+    """Verify package __version__ matches the implemented upstream chex version."""
+    assert isinstance(__version__, str)
+    assert __version__ == "0.1.92"
 
 
 def test_num_devices_available() -> None:

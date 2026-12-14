@@ -1667,11 +1667,20 @@ def test_scripts_verification_suite(tmp_path: pathlib.Path) -> None:
     pre_commit_cfg = (repo_root / ".pre-commit-config.yaml").read_text(encoding="utf-8")
     ci_cfg = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     setup_dev_cfg = (repo_root / "setup_dev_env.sh").read_text(encoding="utf-8")
+    pyproject_cfg = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
     assert "./setup_dev_env.sh --exec" in pre_commit_cfg
     assert "--verify-runtime-closure" in pre_commit_cfg
     assert "--verify-runtime-closure" in ci_cfg
     assert "workflow_dispatch:" in ci_cfg
     assert "typing-extensions" in ci_cfg
+    assert "tags: [ 'v*' ]" in ci_cfg
+    assert "softprops/action-gh-release@v3" in ci_cfg
+    assert "zero-chex/dist/*-py3-none-any.whl" in ci_cfg
+    assert '"version"' in pyproject_cfg
+    assert 'path = "src/zero_chex/__init__.py"' in pyproject_cfg
+    assert "hatch-requirements-txt" in pyproject_cfg
+    assert 'version = "0.1.' not in pyproject_cfg
+    assert len(list((repo_root / ".github" / "workflows").glob("*.yml"))) == 1
     assert "pip uninstall -y zero-orbax zero-optax zero-grain zero-flax ml-switcheroo" in setup_dev_cfg
 
     # 2. check_api_parity

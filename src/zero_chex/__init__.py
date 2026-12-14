@@ -115,6 +115,8 @@ from zero_chex.variants import (
     variants,
 )
 
+__version__: str = "0.1.92"
+
 __all__ = [
     "Array",
     "ArrayBatched",
@@ -135,6 +137,7 @@ __all__ = [
     "Scalar",
     "Shape",
     "TestCase",
+    "__version__",
     "all_variants",
     "assert_axis_dimension",
     "assert_axis_dimension_comparator",

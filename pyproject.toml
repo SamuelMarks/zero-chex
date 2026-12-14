@@ -4,11 +4,14 @@ build-backend = "hatchling.build"
 
 [project]
 name = "zero_chex"
-version = "0.1.90"
 description = "A zero-dependency compliance-focused implementation of chex"
 readme = "README.md"
 requires-python = ">=3.10"
-dynamic = ["dependencies", "optional-dependencies"]
+dynamic = ["version", "dependencies", "optional-dependencies"]
+
+[tool.hatch.version]
+path = "src/zero_chex/__init__.py"
+pattern = '''(?i)^(__version__|VERSION)(?:\s*:\s*str)?\s*=\s*(['"])v?(?P<version>.+?)\2'''
 
 [tool.hatch.metadata]
 allow-direct-references = true

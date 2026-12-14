@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [ master ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ master ]
   workflow_dispatch:
@@ -97,4 +98,14 @@ jobs:
         fi
 
     - name: Build Package
-      run: python -m build
+      run: |
+        python -m build --sdist --wheel
+        ls -la dist/*-py3-none-any.whl
+
+    - name: Publish Universal Wheel to GitHub Release
+      if: startsWith(github.ref, 'refs/tags/v')
+      uses: softprops/action-gh-release@v3
+      with:
+        files: zero-chex/dist/*-py3-none-any.whl
+        fail_on_unmatched_files: true
+        generate_release_notes: true

@@ -12,7 +12,7 @@ from typing import NamedTuple
 import pytest
 import zero_jax
 import zero_jax.numpy as jnp
-from ml_switcheroo_compiler.core.tensor import as_tensor_obj
+from ml_switcheroo_compiler.core.tensor import ensure_tensor
 from ml_switcheroo_ir import DType, LogicalNode, TensorSpec
 from zero_jax._types import PyTree as JaxPyTree
 
@@ -303,7 +303,7 @@ def test_assert_toggles_and_max_traces() -> None:
     assert fn_unbounded(TensorSpec(shape=(2,), dtype=DType.float32)) is not None
     assert fn_unbounded(LogicalNode(id="n1", op_type="Relu", shape_metadata=(2,))) is not None
     assert fn_unbounded(_ShapeOnlyHolder()) is not None
-    adam_state = _AdamNamedTupleStub(step=as_tensor_obj(1), mu=1.0, nu=1.0)
+    adam_state = _AdamNamedTupleStub(step=ensure_tensor(1), mu=1.0, nu=1.0)
     assert fn_unbounded({"a": _StateMappingStub({"w": _VariableStub(1.0)}), "b": adam_state}) is not None
 
     static_wrapped = MaxTracesWrapper(
@@ -1397,7 +1397,8 @@ def test_cross_ecosystem_dataclass_autodiff_and_devices(tmp_path: pathlib.Path) 
 
     w_init = jnp.array([1.0, 2.0])
     b_init = jnp.array([0.5])
-    assert isinstance(w_init, jnp.ndarray) and isinstance(b_init, jnp.ndarray)
+    assert isinstance(w_init, jnp.ndarray)
+    assert isinstance(b_init, jnp.ndarray)
     init_p = _ModelParams(w=w_init, b=b_init)
     assert init_p._fields == ("w", "b")
     assert set(init_p._asdict().keys()) == {"w", "b"}
@@ -1424,22 +1425,19 @@ def test_cross_ecosystem_dataclass_autodiff_and_devices(tmp_path: pathlib.Path) 
     assert isinstance(jitted_p, _ModelParams)
     assert_trees_all_close(jitted_p.w, jnp.array([2.0, 4.0]))
 
-    def _dc_loss(*args: JaxPyTree, **kwargs: JaxPyTree) -> JaxPyTree:
+    def _dc_loss(p: _ModelParams) -> jnp.ndarray:
         """Compute scalar quadratic loss on _ModelParams.
 
         Args:
-            *args: Input _ModelParams.
-            **kwargs: Unused kwargs.
+            p: Input _ModelParams.
 
         Returns:
             Scalar loss array.
         """
-        _ = kwargs
-        p = args[0]
-        assert isinstance(p, _ModelParams)
         sum_w = jnp.sum(p.w * p.w)
         sum_b = jnp.sum(p.b * p.b)
-        assert isinstance(sum_w, jnp.ndarray) and isinstance(sum_b, jnp.ndarray)
+        assert isinstance(sum_w, jnp.ndarray)
+        assert isinstance(sum_b, jnp.ndarray)
         res = sum_w + sum_b
         assert isinstance(res, jnp.ndarray)
         return res
@@ -1458,12 +1456,10 @@ def test_cross_ecosystem_dataclass_autodiff_and_devices(tmp_path: pathlib.Path) 
     b_lin = jnp.array([[0.1, -0.2]])
     x_in = jnp.array([[1.0, -0.5]])
     y_target = jnp.array([[0.25, 0.75]])
-    assert (
-        isinstance(w_lin, jnp.ndarray)
-        and isinstance(b_lin, jnp.ndarray)
-        and isinstance(x_in, jnp.ndarray)
-        and isinstance(y_target, jnp.ndarray)
-    )
+    assert isinstance(w_lin, jnp.ndarray)
+    assert isinstance(b_lin, jnp.ndarray)
+    assert isinstance(x_in, jnp.ndarray)
+    assert isinstance(y_target, jnp.ndarray)
 
     def _composed_linear_l2(inp: PyTree) -> PyTree:
         """Evaluate affine forward pass and squared L2 error via zero_jax.numpy.

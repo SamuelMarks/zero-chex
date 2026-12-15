@@ -6,7 +6,7 @@ import pytest
 import zero_jax.numpy as jnp
 from ml_switcheroo_compiler.core.dtype import DType as CompilerDType
 from ml_switcheroo_compiler.core.tensor import Tensor as CompilerTensor
-from ml_switcheroo_compiler.core.tensor import TensorConfig, as_tensor_obj
+from ml_switcheroo_compiler.core.tensor import TensorConfig, ensure_tensor
 from ml_switcheroo_ir import DType, TensorShape, TensorSpec
 
 from zero_chex import (
@@ -500,7 +500,7 @@ def test_cross_ecosystem_tensor_assertions() -> None:
     assert z_roundtrip == z2d
     z_from_ct = ZeroArray(c_ten)
     assert z_from_ct.shape == (2, 4)
-    z_from_ct0 = ZeroArray(as_tensor_obj(7.0))
+    z_from_ct0 = ZeroArray(ensure_tensor(7.0))
     assert z_from_ct0.shape == ()
     z_from_z = ZeroArray(z2d)
     assert z_from_z == z2d

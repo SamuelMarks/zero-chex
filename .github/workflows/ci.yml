@@ -93,7 +93,8 @@ jobs:
 
     - name: Build Package
       run: |
-        python -m build --sdist --wheel
+        rm -rf dist
+        python -m build --sdist --wheel --no-isolation
         ls -la dist/*-py3-none-any.whl
 
     - name: Publish Universal Wheel to GitHub Release
@@ -101,5 +102,6 @@ jobs:
       uses: softprops/action-gh-release@v3
       with:
         files: zero-chex/dist/*-py3-none-any.whl
+        draft: false
         fail_on_unmatched_files: true
         generate_release_notes: true

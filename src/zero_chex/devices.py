@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 
 from ml_switcheroo_compiler.core.device import Device as CompilerDevice
-from zero_jax._types import ArrayProtocol as JaxArrayProtocol
+from zero_jax._types import PyTreeLeaf as JaxPyTreeLeaf
 
 from zero_chex._algebra.errors import (
     DevicePlacementDomainFault,
@@ -46,7 +46,7 @@ from zero_chex.types import (
 
 
 def _coerce_device_item(
-    item: DeviceProtocol | CompilerDevice | JaxArrayProtocol | tuple[int, ...] | str | int | float | bool | None,
+    item: DeviceProtocol | CompilerDevice | JaxPyTreeLeaf,
 ) -> DeviceProtocol:
     """Convert a device object or string identifier (e.g. 'cpu:0') into a DeviceProtocol.
 
@@ -56,11 +56,13 @@ def _coerce_device_item(
     Returns:
         Normalized DeviceProtocol instance.
     """
-    if isinstance(item, DeviceProtocol):
-        return Device(item.platform.lower(), item.id)
     if isinstance(item, CompilerDevice):
         return Device(item.type.lower(), item.index)
+    if isinstance(item, DeviceProtocol):
+        return Device(item.platform.lower(), item.id)
     raw = str(item).strip().lower()
+    if "index=" in raw and "'" in raw:
+        return Device(raw.split("'", 2)[1], int(raw.split("index=", 1)[1].split()[0]))
     if ":" in raw:
         plat, idx_str = raw.split(":", 1)
         return Device(plat, int(idx_str))

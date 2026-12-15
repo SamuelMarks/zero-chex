@@ -359,7 +359,7 @@ def test_variants_and_testcase() -> None:
     from typing import NamedTuple
 
     from ml_switcheroo_compiler.core.tensor import Tensor as CompilerTensor
-    from ml_switcheroo_compiler.core.tensor import as_tensor_obj
+    from ml_switcheroo_compiler.core.tensor import ensure_tensor
 
     from zero_chex.types import DictKey, PyTree, VariableLeafProtocol
 
@@ -441,9 +441,10 @@ def test_variants_and_testcase() -> None:
         def run_ecosystem(self) -> jnp.ndarray:
             """Execute affine forward and structural state transfer across all 4 variants."""
             w_arr = jnp.array([[0.5, -0.5], [1.0, 0.25]])
-            step_ct = as_tensor_obj(1)
+            step_ct = ensure_tensor(1)
             mu_arr = jnp.array([1.0, 2.0])
-            assert isinstance(w_arr, jnp.ndarray) and isinstance(mu_arr, jnp.ndarray)
+            assert isinstance(w_arr, jnp.ndarray)
+            assert isinstance(mu_arr, jnp.ndarray)
             state = _StateMapStub({"kernel": _VarStub(w_arr)})
             opt_state = _OptTupleStub(step=step_ct, mu={"w": mu_arr})
 

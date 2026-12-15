@@ -12,8 +12,9 @@ import pytest
 import zero_jax.numpy as jnp
 import zero_jax.tree_util as jax_tree_util
 from ml_switcheroo_compiler.core.tensor import Tensor as CompilerTensor
-from ml_switcheroo_compiler.core.tensor import TensorConfig, as_tensor_obj
+from ml_switcheroo_compiler.core.tensor import TensorConfig, ensure_tensor
 from ml_switcheroo_ir import DType, LogicalMesh, PartitionSpec
+from zero_jax._types import PyTree as JaxPyTree
 from zero_jax.sharding import Mesh, NamedSharding
 
 from zero_chex import (
@@ -670,8 +671,8 @@ def test_cross_ecosystem_pytree_integration(tmp_path: pathlib.Path) -> None:
     # 2. NamedTuplePyTreeProtocol & CompilerTensor (0-D and 2-D)
     ct1 = CompilerTensor([[1.0, 2.0]], TensorConfig(shape=(1, 2), dtype="float32"))
     ct2 = CompilerTensor([[1.0, 2.0]], TensorConfig(shape=(1, 2), dtype="float32"))
-    ct0 = as_tensor_obj(0)
-    assert_trees_all_close({"t": ct1, "s": ct0}, {"t": ct2, "s": as_tensor_obj(0)})
+    ct0 = ensure_tensor(0)
+    assert_trees_all_close({"t": ct1, "s": ct0}, {"t": ct2, "s": ensure_tensor(0)})
 
     adam_s1 = _AdamStateTuple(
         step=jnp.array(1),
@@ -756,6 +757,23 @@ def test_cross_ecosystem_pytree_integration(tmp_path: pathlib.Path) -> None:
     assert isinstance(base_1, jnp.ndarray)
     plain_sharded = jnp.ndarray(base_1._tensor, sharding=NamedSharding(plain_mesh, PartitionSpec(("x",))))
     assert_tree_is_sharded({"p": plain_sharded}, devices=[Device("cpu", 0)])
+    from ml_switcheroo_compiler.core.device import Device as CompilerDevice
+
+    from zero_chex.devices import _coerce_device_item
+
+    assert _coerce_device_item(CompilerDevice("cpu", 0)) == Device("cpu", 0)
+
+    def _expect_jax_ndarray_child(child: JaxPyTree) -> jnp.ndarray:
+        """Narrow a zero_jax PyTree child leaf to ``jnp.ndarray``.
+
+        Args:
+            child: Candidate PyTree child leaf.
+
+        Returns:
+            Verified ``jnp.ndarray`` leaf.
+        """
+        assert isinstance(child, jnp.ndarray)
+        return child
 
     # 7. External zero_jax.tree_util registration delegation with pure per-node PyTreeDef.aux_data
     @std_dc.dataclass
@@ -767,7 +785,7 @@ def test_cross_ecosystem_pytree_integration(tmp_path: pathlib.Path) -> None:
     jax_tree_util.register_pytree_with_keys(
         _JaxKeyedBox,
         lambda b: ([(jax_tree_util.GetAttrKey("x"), b.x)], ("keyed_aux",)),
-        lambda _aux, children: _JaxKeyedBox(children[0]),
+        lambda _aux, children: _JaxKeyedBox(_expect_jax_ndarray_child(children[0])),
     )
     box1 = _JaxKeyedBox(base_12)
     _, box_def = tree_flatten(box1)
@@ -786,7 +804,7 @@ def test_cross_ecosystem_pytree_integration(tmp_path: pathlib.Path) -> None:
     jax_tree_util.register_pytree_node(
         _JaxRecordBox,
         lambda b: ([b.x], b.record_id),
-        lambda aux_id, children: _JaxRecordBox(int(aux_id), children[0]),
+        lambda aux_id, children: _JaxRecordBox(int(aux_id), _expect_jax_ndarray_child(children[0])),
     )
     base_34 = jnp.array([3.0, 4.0])
     assert isinstance(base_34, jnp.ndarray)

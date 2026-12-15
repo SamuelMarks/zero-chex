@@ -1576,8 +1576,9 @@ def _unwrap_traced_root_sum(
     ):
         node = global_tracing_state.active_graph.nodes[t.data.id]
         if (
-            node.op_type == "Sum"
+            node.op_type in ("Sum", "ReduceSum")
             and node.attributes.get("axis") is None
+            and node.attributes.get("axes") is None
             and len(node.inputs) == 1
             and node.inputs[0] in global_tracing_state.active_graph.nodes
         ):

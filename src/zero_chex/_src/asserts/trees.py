@@ -27,6 +27,7 @@ from zero_chex.trees import (
     assert_trees_all_equal_sizes,
     assert_trees_all_equal_structs,
     assert_trees_all_finite,
+    check_trees_all_finite_validation,
 )
 
 __all__ = [
@@ -52,4 +53,5 @@ __all__ = [
     "assert_trees_all_equal_sizes",
     "assert_trees_all_equal_structs",
     "assert_trees_all_finite",
+    "check_trees_all_finite_validation",
 ]

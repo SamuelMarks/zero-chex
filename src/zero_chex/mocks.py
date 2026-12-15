@@ -13,7 +13,9 @@ from typing import Generic, ParamSpec, Protocol, TypeAlias, TypeGuard, TypeVar, 
 import zero_jax
 import zero_jax._config_internal as _jax_cfg
 import zero_jax.numpy as jnp
+from ml_switcheroo_compiler.core import EagerMode as _EagerMode
 from ml_switcheroo_compiler.core.tensor import TensorConfig as _CompilerTensorConfig
+from ml_switcheroo_compiler.ops import array as _compiler_array
 from ml_switcheroo_compiler.tracing.state import global_tracing_state
 from ml_switcheroo_compiler.tracing.tracer import ProxyTensor as _ProxyTensor
 from ml_switcheroo_ir import DType, Err, LogicalNode, NonEmpty, TensorSpec
@@ -42,6 +44,9 @@ from zero_chex._src.asserts_internal import (
 )
 from zero_chex._src.asserts_internal import (
     extract_flat_scalars as _extract_flat_scalars,
+)
+from zero_chex._src.asserts_internal import (
+    get_concrete_leaf_shape as _get_concrete_shape,
 )
 from zero_chex._src.asserts_internal import (
     get_leaf_shape as _get_shape,
@@ -810,8 +815,8 @@ def _invoke_differentiable(
     if all(_is_numeric_arg(a) for a in args):
         num_args: list[Numeric] = [a for a in args if _is_numeric_arg(a)]
         return functools.partial(f, *num_args)()
-    assert isinstance(f, VariadicPyTreeCallableProtocol)
-    return f(*args)
+    pytree_fn: VariadicPyTreeCallableProtocol = functools.partial(f)
+    return pytree_fn(*args)
 
 
 def _abstract_leaf_signature(item: PyTree, is_static: bool = False) -> str:
@@ -1044,6 +1049,7 @@ def _is_pytree_result(val: R) -> TypeGuard[PyTree]:
                 type(None),
                 ArrayProtocol,
                 CompilerTensor,
+                _ProxyTensor,
                 JaxNdarray,
                 ShapeOnlyProtocol,
                 TensorSpec,
@@ -1425,15 +1431,12 @@ def _jax_array_from_floats(values: Sequence[float], shape: tuple[int, ...]) -> J
     Returns:
         Shaped ``JaxNdarray`` instance.
     """
+    with _EagerMode():
+        payload: float | list[float] = values[0] if not shape else list(values)
+        base_arr = JaxNdarray(_compiler_array(payload, dtype="float32"))
     if not shape:
-        raw_scalar = jnp.array(values[0])
-        assert isinstance(raw_scalar, JaxNdarray)
-        return raw_scalar
-    raw_flat = jnp.array(list(values))
-    assert isinstance(raw_flat, JaxNdarray)
-    reshaped = raw_flat.reshape(shape)
-    assert isinstance(reshaped, JaxNdarray)
-    return reshaped
+        return base_arr
+    return base_arr.reshape(shape)
 
 
 def _rebuild_pytree_from_floats(template: PyTree, flat_values: Sequence[float]) -> PyTree:
@@ -1497,7 +1500,7 @@ def _rebuild_pytree_with_jets(
                 else:
                     jets.append(_TaylorJet.constant(val, order))
             offset += len(scalars)
-            new_leaves.append(_TaylorJetArray(jets, shape=_get_shape(leaf), dtype=_get_type(leaf)))
+            new_leaves.append(_TaylorJetArray(jets, shape=_get_concrete_shape(leaf), dtype=_get_type(leaf)))
         else:
             val = _scalar_from_numeric(leaf)
             jet = (
@@ -1554,15 +1557,15 @@ def _compute_nth_fd_derivative(
 
 
 def _unwrap_traced_root_sum(
-    out: JaxNdarray | CompilerTensor | float | int,
-) -> JaxNdarray | CompilerTensor | float | int:
+    out: PyTree,
+) -> JaxPyTree:
     """Unwrap a root full-tensor Sum node during active tracing so ir_grad seeds matching shape.
 
     Args:
         out: Traced output value from _jax_f.
 
     Returns:
-        Unwrapped JaxNdarray if out is a root Sum node, otherwise out unchanged.
+        Unwrapped JaxNdarray if out is a root Sum node, otherwise out as a JaxPyTree.
     """
     t = out._tensor if isinstance(out, JaxNdarray) else out
     if (
@@ -1572,28 +1575,35 @@ def _unwrap_traced_root_sum(
         and isinstance(t.data, _ProxyTensor)
     ):
         node = global_tracing_state.active_graph.nodes[t.data.id]
-        if node.op_type == "Sum" and node.attributes.get("axis") is None and len(node.inputs) == 1:
+        if (
+            node.op_type == "Sum"
+            and node.attributes.get("axis") is None
+            and len(node.inputs) == 1
+            and node.inputs[0] in global_tracing_state.active_graph.nodes
+        ):
             in_id = node.inputs[0]
             in_node = global_tracing_state.active_graph.nodes[in_id]
-            in_shape = tuple(int(d) for d in in_node.shape_metadata)
+            in_shape = tuple(int(d) for d in (in_node.shape_metadata or ()))
             return jnp.ndarray(
                 CompilerTensor(
                     data=_ProxyTensor(id=in_id, shape=in_shape, dtype=t.dtype.value),
                     config=_CompilerTensorConfig(shape=in_shape, dtype=t.dtype, device=t.device),
                 )
             )
-    return out
+    if isinstance(out, (JaxNdarray, CompilerTensor, float, int, bool)):
+        return out
+    return _jax_array_from_floats(_pytree_to_float_list(out), ())
 
 
 def _build_unit_tangent_args(
-    jax_args: Sequence[JaxPyTree],
+    jax_args: Sequence[JaxNdarray],
     arg_idx: int,
     elem_idx: int,
 ) -> tuple[JaxPyTree, ...]:
     """Construct tangent PyTree arguments with 1.0 at (arg_idx, elem_idx) and 0.0 elsewhere.
 
     Args:
-        jax_args: Primal JaxPyTree arguments.
+        jax_args: Primal JaxNdarray arguments.
         arg_idx: Target argument index.
         elem_idx: Flat scalar index within target argument.
 
@@ -1602,7 +1612,6 @@ def _build_unit_tangent_args(
     """
     tangents: list[JaxPyTree] = []
     for idx, arg in enumerate(jax_args):
-        assert isinstance(arg, JaxNdarray)
         n_elems = math.prod(arg.shape) if arg.shape else 1
         flat_t = [1.0 if (idx == arg_idx and k == elem_idx) else 0.0 for k in range(n_elems)]
         t_arr: JaxNdarray = _jax_array_from_floats(flat_t, arg.shape)
@@ -1632,17 +1641,17 @@ def _compute_autodiff_nth_derivative(
     if isinstance(f, (CustomJVPWrapper, CustomVJPWrapper)) or (
         order == 1 and any(isinstance(a, (JaxNdarray, CompilerTensor)) for a in f_args)
     ):
-        jax_args = [
-            _jax_array_from_floats(_pytree_to_float_list(a), _get_shape(a))
+        jax_args: list[JaxNdarray] = [
+            _jax_array_from_floats(_pytree_to_float_list(a), _get_concrete_shape(a))
             if isinstance(a, (ArrayProtocol, CompilerTensor, JaxNdarray))
-            else (_jax_array_from_floats([float(a)], ()) if isinstance(a, (int, float, bool)) else a)
+            else _jax_array_from_floats(_pytree_to_float_list(a), ())
             for a in f_args
         ]
         if isinstance(f, CustomVJPWrapper) and f.fwd is not None and f.bwd is not None:
             fwd_out = f.fwd(*jax_args)
-            assert isinstance(fwd_out, tuple) and len(fwd_out) == 2
+            if not isinstance(fwd_out, tuple) or len(fwd_out) != 2:
+                raise TypeError("CustomVJP fwd rule must return a (primal_out, residuals) pair.")
             primal_out, residuals = fwd_out
-            assert isinstance(primal_out, JaxNdarray)
             cot = jnp.ones_like(primal_out)
             bwd_grads = f.bwd(residuals, cot)
             g_tuple = bwd_grads if isinstance(bwd_grads, tuple) else (bwd_grads,)
@@ -1665,7 +1674,6 @@ def _compute_autodiff_nth_derivative(
             _ = j_kwargs
             pytree_j_args: list[PyTree] = [a for a in j_args if _is_pytree_result(a)]
             out = _invoke_differentiable(f, pytree_j_args)
-            assert isinstance(out, (JaxNdarray, CompilerTensor, float, int))
             return _unwrap_traced_root_sum(out)
 
         if isinstance(f, CustomJVPWrapper):

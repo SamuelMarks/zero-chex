@@ -5,7 +5,16 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from typing import TypeAlias, TypeGuard, Union
 
-from ml_switcheroo_ir import Err, Ok, Result, ShapeMismatchError, broadcast_shapes
+from ml_switcheroo_ir import (
+    AttributeValue,
+    Err,
+    Ok,
+    Result,
+    ShapeMismatchError,
+    SymInt,
+    SymNode,
+    broadcast_shapes,
+)
 
 from zero_chex._algebra.errors import (
     AxisDimensionDomainFault,
@@ -17,6 +26,9 @@ from zero_chex._algebra.errors import (
 from zero_chex._algebra.identifiers import validate_axis_index
 from zero_chex._src.asserts_internal import (
     are_asserts_enabled,
+    are_symbolic_dims_contradictory,
+    dispatch_chex_ir_assertion,
+    normalize_shape_dim,
 )
 from zero_chex._src.asserts_internal import (
     dtypes_match as _dtypes_match,
@@ -46,8 +58,10 @@ from zero_chex.types import (
     JaxNdarray,
     MappableDataclassProtocol,
     NamedTuplePyTreeProtocol,
+    ProxyTensor,
     PyTree,
     Scalar,
+    ShapeDim,
     ShapeOnlyProtocol,
     StateMappingProtocol,
     TDimMatcher,
@@ -101,9 +115,102 @@ def _is_input_sequence(inputs: Sequence[ArrayTree] | ArrayTree) -> TypeGuard[Seq
     Returns:
         True if inputs is a non-string, non-array Sequence (e.g., list, tuple, custom Sequence).
     """
-    if isinstance(inputs, (str, bytes, ArrayProtocol, CompilerTensor, JaxNdarray, ShapeOnlyProtocol)):
+    if isinstance(
+        inputs,
+        (str, bytes, ArrayProtocol, CompilerTensor, ProxyTensor, JaxNdarray, ShapeOnlyProtocol),
+    ):
         return False
     return isinstance(inputs, Sequence)
+
+
+def _serialize_rank_spec_attr(
+    spec: int | set[int] | Sequence[int | set[int] | Sequence[int]],
+) -> AttributeValue:
+    """Convert an ``assert_rank`` rank specification into a JSON-safe IR ``AttributeValue``.
+
+    Args:
+        spec: Integer rank, set of allowed ranks, or nested sequence of rank specifications.
+
+    Returns:
+        JSON-safe ``AttributeValue`` representation (converting Python sets to sorted lists).
+    """
+    if isinstance(spec, int):
+        return spec
+    if isinstance(spec, set):
+        return sorted(spec)
+    return [_serialize_rank_spec_attr(elem) for elem in spec]
+
+
+def _serialize_dim_matcher_attr(matcher: TDimMatcher) -> AttributeValue:
+    """Convert a single ``TDimMatcher`` token into a JSON-safe IR ``AttributeValue``.
+
+    Args:
+        matcher: Dimension matcher token.
+
+    Returns:
+        JSON-safe ``AttributeValue`` token for ``chex::AssertShape``.
+    """
+    if matcher is None:
+        return "*"
+    if isinstance(matcher, EllipsisType):
+        return "..."
+    if isinstance(matcher, int) and not isinstance(matcher, bool):
+        return matcher
+    if isinstance(matcher, set):
+        return sorted(matcher)
+    if isinstance(matcher, tuple):
+        return list(matcher)
+    return str(matcher)
+
+
+def _serialize_shape_pattern_attr(pattern: Sequence[TDimMatcher]) -> list[AttributeValue]:
+    """Convert a normalized shape matcher sequence into a JSON-safe IR attribute list.
+
+    Args:
+        pattern: Sequence of ``TDimMatcher`` tokens.
+
+    Returns:
+        List of JSON-safe ``AttributeValue`` tokens.
+    """
+    return [_serialize_dim_matcher_attr(tok) for tok in pattern]
+
+
+def _dims_compatible_with_witness(lhs: ShapeDim, rhs: ShapeDim) -> tuple[bool, ShapeDim]:
+    """Check compatibility of two concrete or symbolic dimensions and return the refined witness.
+
+    Args:
+        lhs: Left concrete or symbolic dimension.
+        rhs: Right concrete or symbolic dimension.
+
+    Returns:
+        Pair ``(is_compatible, refined_witness_dim)`` preferring concrete integers over symbols.
+    """
+    nl = normalize_shape_dim(lhs)
+    nr = normalize_shape_dim(rhs)
+    if isinstance(nl, int) and not isinstance(nl, bool) and isinstance(nr, int) and not isinstance(nr, bool):
+        return nl == nr, nl
+    if isinstance(nl, int) and not isinstance(nl, bool):
+        return nl >= 0, nl
+    if isinstance(nr, int) and not isinstance(nr, bool):
+        return nr >= 0, nr
+    if are_symbolic_dims_contradictory(nl, nr):
+        return False, nl
+    return True, nl
+
+
+def _shapes_compatible(lhs: Sequence[ShapeDim], rhs: Sequence[ShapeDim]) -> bool:
+    """Check whether two shape tuples have identical rank and non-contradictory dimensions.
+
+    Args:
+        lhs: First concrete or symbolic shape sequence.
+        rhs: Second concrete or symbolic shape sequence.
+
+    Returns:
+        True if ranks match and every axis pair is compatible.
+    """
+    if len(lhs) != len(rhs):
+        return False
+    return all(_dims_compatible_with_witness(a, b)[0] for a, b in zip(lhs, rhs, strict=False))
 
 
 def assert_equal(
@@ -209,8 +316,8 @@ def assert_not_both_none(
 
 
 def assert_is_broadcastable(
-    shape_a: Sequence[int],
-    shape_b: Sequence[int],
+    shape_a: Sequence[ShapeDim],
+    shape_b: Sequence[ShapeDim],
     *,
     custom_message: str | None = None,
     custom_message_format_vars: Sequence[Scalar | str] = (),
@@ -316,20 +423,23 @@ def assert_axis_dimension_comparator(
             exception_type=exception_type,
         )
     )
-    dim = shape[canon_axis]
-    if not pass_fn(dim):
-        raise_chex_domain_error(
-            AxisDimensionDomainFault(
-                axis=axis,
-                ndim=len(shape),
-                actual_dim=dim,
-                expected_desc=error_string,
-            ),
-            custom_message=custom_message,
-            custom_message_format_vars=custom_message_format_vars,
-            include_default_message=include_default_message,
-            exception_type=exception_type,
-        )
+    dim = normalize_shape_dim(shape[canon_axis])
+    if isinstance(dim, int) and not isinstance(dim, bool):
+        if not pass_fn(dim):
+            raise_chex_domain_error(
+                AxisDimensionDomainFault(
+                    axis=axis,
+                    ndim=len(shape),
+                    actual_dim=dim,
+                    expected_desc=error_string,
+                ),
+                custom_message=custom_message,
+                custom_message_format_vars=custom_message_format_vars,
+                include_default_message=include_default_message,
+                exception_type=exception_type,
+            )
+    wildcard_pat: list[AttributeValue] = ["*" for _ in shape]
+    dispatch_chex_ir_assertion("AssertShape", [tensor], attributes={"expected_shapes": wildcard_pat})
 
 
 def assert_axis_dimension(
@@ -356,16 +466,35 @@ def assert_axis_dimension(
     Raises:
         Exception: If axis is out of bounds or shape[axis] != expected.
     """
-    assert_axis_dimension_comparator(
-        tensor,
-        axis,
-        lambda dim: dim == expected,
-        error_string=f"equal to {expected}",
-        custom_message=custom_message,
-        custom_message_format_vars=custom_message_format_vars,
-        include_default_message=include_default_message,
-        exception_type=exception_type,
+    if not are_asserts_enabled():
+        return
+    shape = _get_shape(tensor)
+    canon_axis = int(
+        raise_chex_boundary(
+            validate_axis_index(axis, len(shape)),
+            custom_message=custom_message,
+            custom_message_format_vars=custom_message_format_vars,
+            include_default_message=include_default_message,
+            exception_type=exception_type,
+        )
     )
+    dim = normalize_shape_dim(shape[canon_axis])
+    is_bad_concrete = isinstance(dim, int) and not isinstance(dim, bool) and dim != expected
+    if expected < 0 or is_bad_concrete:
+        raise_chex_domain_error(
+            AxisDimensionDomainFault(
+                axis=axis,
+                ndim=len(shape),
+                actual_dim=dim,
+                expected_desc=f"equal to {expected}",
+            ),
+            custom_message=custom_message,
+            custom_message_format_vars=custom_message_format_vars,
+            include_default_message=include_default_message,
+            exception_type=exception_type,
+        )
+    axis_pat: list[AttributeValue] = [expected if idx == canon_axis else "*" for idx in range(len(shape))]
+    dispatch_chex_ir_assertion("AssertShape", [tensor], attributes={"expected_shapes": axis_pat})
 
 
 def assert_axis_dimension_gt(
@@ -581,9 +710,10 @@ def assert_equal_shape(
     if not inputs:
         return
     if dims is None:
-        ref_shape = _get_shape(inputs[0])
+        witness = list(_get_shape(inputs[0]))
         for item in inputs[1:]:
-            if _get_shape(item) != ref_shape:
+            cur_shape = _get_shape(item)
+            if len(cur_shape) != len(witness):
                 _raise_chex_error(
                     f"Arrays have different shapes: {[_get_shape(t) for t in inputs]}.",
                     custom_message=custom_message,
@@ -591,12 +721,24 @@ def assert_equal_shape(
                     include_default_message=include_default_message,
                     exception_type=exception_type,
                 )
+            for ax_idx, (w_dim, cur_dim) in enumerate(zip(witness, cur_shape, strict=False)):
+                ok, refined = _dims_compatible_with_witness(w_dim, cur_dim)
+                if not ok:
+                    _raise_chex_error(
+                        f"Arrays have different shapes: {[_get_shape(t) for t in inputs]}.",
+                        custom_message=custom_message,
+                        custom_message_format_vars=custom_message_format_vars,
+                        include_default_message=include_default_message,
+                        exception_type=exception_type,
+                    )
+                witness[ax_idx] = refined
+        dispatch_chex_ir_assertion("AssertEqualShape", list(inputs))
     else:
         dim_list = [dims] if isinstance(dims, int) else list(dims)
         shape0 = _get_shape(inputs[0])
         if any(d >= len(shape0) or d < -len(shape0) for d in dim_list):
             raise ValueError(f"dims {dim_list} out of bounds for shape {shape0}.")
-        expected_dims = [shape0[d] for d in dim_list]
+        witness_dims = [shape0[d] for d in dim_list]
         for item in inputs[1:]:
             st = _get_shape(item)
             if any(d >= len(st) or d < -len(st) for d in dim_list):
@@ -607,8 +749,9 @@ def assert_equal_shape(
                     include_default_message=include_default_message,
                     exception_type=exception_type,
                 )
-            for d, expected_val in zip(dim_list, expected_dims, strict=False):
-                if st[d] != expected_val:
+            for k_idx, (d, expected_val) in enumerate(zip(dim_list, witness_dims, strict=False)):
+                ok, refined = _dims_compatible_with_witness(expected_val, st[d])
+                if not ok:
                     _raise_chex_error(
                         f"Dimension {d} mismatch: expected {expected_val}, got {st[d]}.",
                         custom_message=custom_message,
@@ -616,6 +759,8 @@ def assert_equal_shape(
                         include_default_message=include_default_message,
                         exception_type=exception_type,
                     )
+                witness_dims[k_idx] = refined
+        dispatch_chex_ir_assertion("AssertEqualShape", list(inputs), attributes={"dims": dim_list})
 
 
 def assert_equal_shape_prefix(
@@ -656,16 +801,19 @@ def assert_equal_shape_prefix(
             include_default_message=include_default_message,
             exception_type=exception_type,
         )
-    prefix = shapes[0][:prefix_len]
+    prefix = list(shapes[0][:prefix_len])
     for s in shapes[1:]:
-        if s[:prefix_len] != prefix:
-            _raise_chex_error(
-                f"Arrays have different shape prefixes of length {prefix_len}: {shapes}",
-                custom_message=custom_message,
-                custom_message_format_vars=custom_message_format_vars,
-                include_default_message=include_default_message,
-                exception_type=exception_type,
-            )
+        for idx, (w_dim, cur_dim) in enumerate(zip(prefix, s[:prefix_len], strict=False)):
+            ok, refined = _dims_compatible_with_witness(w_dim, cur_dim)
+            if not ok:
+                _raise_chex_error(
+                    f"Arrays have different shape prefixes of length {prefix_len}: {shapes}",
+                    custom_message=custom_message,
+                    custom_message_format_vars=custom_message_format_vars,
+                    include_default_message=include_default_message,
+                    exception_type=exception_type,
+                )
+            prefix[idx] = refined
 
 
 def assert_equal_shape_suffix(
@@ -706,16 +854,19 @@ def assert_equal_shape_suffix(
             include_default_message=include_default_message,
             exception_type=exception_type,
         )
-    suffix = shapes[0][-suffix_len:]
+    suffix = list(shapes[0][-suffix_len:])
     for s in shapes[1:]:
-        if s[-suffix_len:] != suffix:
-            _raise_chex_error(
-                f"Arrays have different shape suffixes of length {suffix_len}: {shapes}",
-                custom_message=custom_message,
-                custom_message_format_vars=custom_message_format_vars,
-                include_default_message=include_default_message,
-                exception_type=exception_type,
-            )
+        for idx, (w_dim, cur_dim) in enumerate(zip(suffix, s[-suffix_len:], strict=False)):
+            ok, refined = _dims_compatible_with_witness(w_dim, cur_dim)
+            if not ok:
+                _raise_chex_error(
+                    f"Arrays have different shape suffixes of length {suffix_len}: {shapes}",
+                    custom_message=custom_message,
+                    custom_message_format_vars=custom_message_format_vars,
+                    include_default_message=include_default_message,
+                    exception_type=exception_type,
+                )
+            suffix[idx] = refined
 
 
 def assert_equal_size(
@@ -820,6 +971,12 @@ def assert_rank(
                         include_default_message=include_default_message,
                         exception_type=exception_type,
                     )
+            for item, spec in zip(items_list, expected_ranks, strict=False):
+                dispatch_chex_ir_assertion(
+                    "AssertRank",
+                    [item],
+                    attributes={"expected_ranks": _serialize_rank_spec_attr(spec)},
+                )
             return
         for item in items_list:
             if not _match_single_rank(_get_rank(item), expected_ranks):
@@ -830,6 +987,13 @@ def assert_rank(
                     include_default_message=include_default_message,
                     exception_type=exception_type,
                 )
+        shared_rank_attr = _serialize_rank_spec_attr(expected_ranks)
+        for item in items_list:
+            dispatch_chex_ir_assertion(
+                "AssertRank",
+                [item],
+                attributes={"expected_ranks": shared_rank_attr},
+            )
         return
 
     r = _get_rank(inputs)
@@ -850,43 +1014,84 @@ def assert_rank(
             include_default_message=include_default_message,
             exception_type=exception_type,
         )
+    dispatch_chex_ir_assertion(
+        "AssertRank",
+        [inputs],
+        attributes={"expected_ranks": _serialize_rank_spec_attr(expected_ranks)},
+    )
+
+
+def _bind_symbolic_matcher(
+    actual_dim: ShapeDim,
+    sym_key: str,
+    bindings: dict[str, ShapeDim] | None,
+) -> bool:
+    """Unify ``actual_dim`` against a symbolic dimension identifier ``sym_key`` in ``bindings``.
+
+    Args:
+        actual_dim: Normalized concrete ``int`` or symbolic ``ShapeDim``.
+        sym_key: Symbolic variable identifier from the expected shape pattern.
+        bindings: Optional mutable binding table shared across the assertion call.
+
+    Returns:
+        True if ``actual_dim`` is consistent with ``bindings[sym_key]``, False if statically contradictory.
+    """
+    if bindings is None:
+        return True
+    if sym_key not in bindings:
+        bindings[sym_key] = actual_dim
+        return True
+    ok, refined = _dims_compatible_with_witness(bindings[sym_key], actual_dim)
+    if ok:
+        bindings[sym_key] = refined
+    return ok
 
 
 def _dim_matches(
-    actual_dim: int,
+    actual_dim: ShapeDim,
     matcher: TDimMatcher,
-    bindings: dict[str, int] | None = None,
+    bindings: dict[str, ShapeDim] | None = None,
 ) -> bool:
-    """Check whether a single dimension size matches a dimension matcher token.
+    """Check whether a single concrete or symbolic dimension satisfies a dimension matcher token.
 
     Args:
-        actual_dim: Actual integer dimension size.
-        matcher: Expected int, set of ints, tuple of ints, symbolic string, or None wildcard.
+        actual_dim: Actual concrete ``int`` or symbolic (``str``, ``SymInt``, ``SymNode``) dimension.
+        matcher: Expected ``int``, ``set[int]``, ``tuple[int, ...]``, symbolic ``str``/``SymInt``/``SymNode``,
+            or ``None``.
         bindings: Optional dictionary tracking symbolic dimension bindings across a call.
 
     Returns:
-        True if actual_dim satisfies matcher.
+        True if ``actual_dim`` satisfies ``matcher`` (or cannot be statically falsified when symbolic).
     """
     if matcher is None:
         return True
-    if isinstance(matcher, int) and not isinstance(matcher, bool):
-        return actual_dim == matcher
-    if isinstance(matcher, (set, tuple)):
-        return actual_dim in matcher
-    if isinstance(matcher, str):
-        if bindings is None:
-            return True
-        if matcher in bindings:
-            return bindings[matcher] == actual_dim
-        bindings[matcher] = actual_dim
-        return True
-    return False
+    if isinstance(matcher, EllipsisType):
+        return False
+
+    norm_actual = normalize_shape_dim(actual_dim)
+    resolved_matcher: TDimMatcher = matcher
+    if isinstance(matcher, (SymInt, SymNode)):
+        norm_m = normalize_shape_dim(matcher)
+        resolved_matcher = norm_m if isinstance(norm_m, int) and not isinstance(norm_m, bool) else str(norm_m)
+
+    if isinstance(norm_actual, int) and not isinstance(norm_actual, bool):
+        if isinstance(resolved_matcher, int) and not isinstance(resolved_matcher, bool):
+            return norm_actual == resolved_matcher
+        if isinstance(resolved_matcher, (set, tuple)):
+            return norm_actual in resolved_matcher
+        return _bind_symbolic_matcher(norm_actual, str(resolved_matcher), bindings)
+
+    if isinstance(resolved_matcher, int) and not isinstance(resolved_matcher, bool):
+        return resolved_matcher >= 0
+    if isinstance(resolved_matcher, (set, tuple)):
+        return any(m >= 0 for m in resolved_matcher)
+    return _bind_symbolic_matcher(norm_actual, str(resolved_matcher), bindings)
 
 
 def _match_single_shape_result(
-    actual_shape: tuple[int, ...],
+    actual_shape: tuple[ShapeDim, ...],
     pattern: TShapeMatcher,
-    bindings: dict[str, int] | None = None,
+    bindings: dict[str, ShapeDim] | None = None,
 ) -> Result[ZeroChexDomainError, None]:
     """Purely validate that ``actual_shape`` matches a single shape matcher pattern.
 
@@ -1004,7 +1209,7 @@ def _to_dim_matcher_list(
     """
     result: list[TDimMatcher] = []
     for item in raw_shape:
-        if item is None or item is Ellipsis or isinstance(item, str):
+        if item is None or item is Ellipsis or isinstance(item, (str, SymInt, SymNode)):
             result.append(item)
         elif isinstance(item, int) and not isinstance(item, bool):
             result.append(item)
@@ -1048,7 +1253,7 @@ def assert_shape(
     if not are_asserts_enabled():
         return
     resolved_shapes: TShapeMatcher | Sequence[TShapeMatcher] = () if expected_shapes is None else expected_shapes
-    bindings: dict[str, int] = {}
+    bindings: dict[str, ShapeDim] = {}
     if _is_pytree_container(inputs):
         items_list = (
             list(inputs)
@@ -1060,13 +1265,20 @@ def assert_shape(
                 raise ValueError(
                     f"Length of inputs ({len(items_list)}) != length of expected_shapes ({len(resolved_shapes)})."
                 )
-            for item, pat in zip(items_list, resolved_shapes, strict=False):
+            parsed_pats = [_to_dim_matcher_list(pat) for pat in resolved_shapes]
+            for item, pat_list in zip(items_list, parsed_pats, strict=False):
                 raise_chex_boundary(
-                    _match_single_shape_result(_get_shape(item), _to_dim_matcher_list(pat), bindings),
+                    _match_single_shape_result(_get_shape(item), pat_list, bindings),
                     custom_message=custom_message,
                     custom_message_format_vars=custom_message_format_vars,
                     include_default_message=include_default_message,
                     exception_type=exception_type,
+                )
+            for item, pat_list in zip(items_list, parsed_pats, strict=False):
+                dispatch_chex_ir_assertion(
+                    "AssertShape",
+                    [item],
+                    attributes={"expected_shapes": _serialize_shape_pattern_attr(pat_list)},
                 )
             return
         single_pat = _to_dim_matcher_list(resolved_shapes)
@@ -1078,6 +1290,13 @@ def assert_shape(
                 include_default_message=include_default_message,
                 exception_type=exception_type,
             )
+        serialized_single = _serialize_shape_pattern_attr(single_pat)
+        for item in items_list:
+            dispatch_chex_ir_assertion(
+                "AssertShape",
+                [item],
+                attributes={"expected_shapes": serialized_single},
+            )
         return
 
     single_pattern = _to_dim_matcher_list(resolved_shapes)
@@ -1087,6 +1306,11 @@ def assert_shape(
         custom_message_format_vars=custom_message_format_vars,
         include_default_message=include_default_message,
         exception_type=exception_type,
+    )
+    dispatch_chex_ir_assertion(
+        "AssertShape",
+        [inputs],
+        attributes={"expected_shapes": _serialize_shape_pattern_attr(single_pattern)},
     )
 
 

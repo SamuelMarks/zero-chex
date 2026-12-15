@@ -525,3 +525,288 @@ def test_cross_ecosystem_tensor_assertions() -> None:
     assert_size(sa, 4)
     assert_type(sa, "float32")
     assert z2d == sa
+
+
+def test_eager_ir_and_aot_symbolic_shape_rank_assertions() -> None:
+    """Verify eager chex IR telemetry, symbolic SymInt/SymNode shape matching, AoT emission, and runtime handlers."""
+    from ml_switcheroo_compiler.interpreter.eager_ir import (
+        eager_ir_audit_scope,
+        get_eager_ir_proven_graphs,
+        get_eager_ir_step_count,
+    )
+    from ml_switcheroo_compiler.interpreter.evaluator import evaluate_graph
+    from ml_switcheroo_compiler.tracing.tracer import ProxyTensor, TracerSession
+    from ml_switcheroo_ir import (
+        LogicalNode,
+        Ok,
+        ProvenGraph,
+        SymInt,
+        SymNode,
+        Valid,
+        eliminate_dead_nodes,
+        prove_acyclic_sorted,
+        upgrade_to_schema_valid,
+    )
+
+    from zero_chex import disable_asserts, enable_asserts
+    from zero_chex._src.asserts_internal import (
+        _runtime_chex_assert_all_finite,
+        _runtime_chex_assert_equal_shape,
+        _runtime_chex_assert_rank,
+        _runtime_chex_assert_shape,
+        _runtime_dim_matches_attr,
+        are_symbolic_dims_contradictory,
+        dispatch_chex_ir_assertion,
+        emit_chex_ir_assertion,
+        extract_traced_proxy,
+        get_concrete_leaf_shape,
+        is_valid_shape_dim,
+        normalize_shape_dim,
+        try_leaf_to_eager_compiler_tensor,
+    )
+    from zero_chex.assertions import _shapes_compatible
+    from zero_chex.types import ShapeDim, is_array
+
+    class _SymbolicTupleShapeStub:
+        """ShapeOnlyProtocol stub exposing symbolic or invalid shape tuples."""
+
+        def __init__(self, dims: tuple[ShapeDim, ...]) -> None:
+            """Initialize symbolic shape stub.
+
+            Args:
+                dims: Tuple of concrete or symbolic dimensions.
+            """
+            self._dims = dims
+
+        @property
+        def shape(self) -> tuple[ShapeDim, ...]:
+            """Return symbolic shape tuple."""
+            return self._dims
+
+    # 1. Eager mode IR telemetry for assert_rank, assert_shape, and assert_equal_shape (including >16 chunking)
+    ez = ZeroArray.zeros((2, 3), dtype=DType.float32)
+    with eager_ir_audit_scope():
+        assert_rank(ez, 2)
+        assert get_eager_ir_step_count() > 0
+        rank_graphs = get_eager_ir_proven_graphs()
+        assert any(
+            g.ordered_nodes[0].domain == "chex" and g.ordered_nodes[0].op_type == "AssertRank" for g in rank_graphs
+        )
+
+    with eager_ir_audit_scope():
+        assert_shape(ez, (2, 3))
+        assert get_eager_ir_step_count() > 0
+        shape_graphs = get_eager_ir_proven_graphs()
+        assert any(
+            g.ordered_nodes[0].domain == "chex" and g.ordered_nodes[0].op_type == "AssertShape" for g in shape_graphs
+        )
+
+    with eager_ir_audit_scope():
+        eighteen_eager = [ZeroArray.zeros((2, 3), dtype=DType.float32) for _ in range(18)]
+        assert_equal_shape(eighteen_eager)
+        assert get_eager_ir_step_count() == 2
+
+    # Single-element assert_equal_shape does not emit a binary/variadic AssertEqualShape step
+    assert dispatch_chex_ir_assertion("AssertEqualShape", [ez]) is None
+
+    # 2. Symbolic dimension normalization, validation, polynomial contradiction, and shape extraction helpers
+    sym_b = SymInt("B")
+    sym_c4 = SymInt(4)
+    node_b = SymNode.to_node("B")
+    node_c6 = SymNode.to_node(6)
+
+    assert normalize_shape_dim(3) == 3
+    assert normalize_shape_dim(sym_c4) == 4
+    assert normalize_shape_dim(sym_b) == sym_b
+    assert normalize_shape_dim(node_c6) == 6
+    assert normalize_shape_dim(node_b) == node_b
+    assert normalize_shape_dim(" 8 ") == 8
+    assert normalize_shape_dim("batch") == "batch"
+
+    assert is_valid_shape_dim(True) is False
+    assert is_valid_shape_dim(-1) is False
+    assert is_valid_shape_dim(0) is True
+    assert is_valid_shape_dim("   ") is False
+    assert is_valid_shape_dim("B") is True
+    assert is_valid_shape_dim(sym_b) is True
+
+    assert are_symbolic_dims_contradictory("?", "B") is False
+    assert are_symbolic_dims_contradictory(sym_b // 2, sym_b) is False
+    assert are_symbolic_dims_contradictory(sym_b, SymInt("N")) is False
+    assert are_symbolic_dims_contradictory(sym_b, sym_b) is False
+    assert are_symbolic_dims_contradictory(sym_b, sym_b + 1) is True
+    assert _shapes_compatible((2, 3), (2, 3, 4)) is False
+
+    inert_proxy = ProxyTensor("inert_x", ("B", "4"), dtype="float32")
+    assert is_array(inert_proxy)
+    assert _get_shape(inert_proxy) == ("B", 4)
+    assert _get_shape(_SymbolicTupleShapeStub(("B", 4))) == ("B", 4)
+    assert _get_shape(_SymbolicTupleShapeStub((True, -1))) == ()
+    assert _get_shape(LogicalNode(id="ln1", op_type="Relu", inputs=[], shape_metadata=("B", 4))) == ("B", 4)
+    assert _get_shape(LogicalNode(id="ln2", op_type="Relu", inputs=[], shape_metadata=None)) == ()
+    with pytest.raises(ValueError, match="Expected concrete integer dimensions"):
+        get_concrete_leaf_shape(inert_proxy)
+
+    inert_info = extract_traced_proxy(inert_proxy)
+    assert inert_info is not None
+    assert emit_chex_ir_assertion("AssertRank", [inert_info]) is None
+    assert try_leaf_to_eager_compiler_tensor(inert_proxy) is None
+
+    # 3. AoT TracerSession: symbolic matching, static trace-time rejection, >16 chunking, DCE survival, ProvenGraph
+    with TracerSession(name="ChexTensorAoT") as session:
+        assert emit_chex_ir_assertion("AssertRank", []) is None
+        assert dispatch_chex_ir_assertion("AssertRank", [42]) is None
+        assert try_leaf_to_eager_compiler_tensor(ez) is None
+
+        p_b4 = ProxyTensor("p_b4", (sym_b, 4), dtype="float32")
+        p_b8 = CompilerTensor(
+            ProxyTensor("p_b8", ("B", "8"), dtype="float32"),
+            TensorConfig(shape=("B", 8), dtype=CompilerDType.float32),
+        )
+        p_jax = jnp.ndarray(
+            CompilerTensor(
+                ProxyTensor("p_jax", ("B", 4, 6), dtype="float32"),
+                TensorConfig(shape=("B", 4, 6), dtype=CompilerDType.float32),
+            )
+        )
+
+        # Valid symbolic & concrete assertions emitting chex::AssertRank, chex::AssertShape, chex::AssertEqualShape
+        assert_rank(p_b4, 2)
+        assert_rank(p_b4, [2, 3])
+        assert_rank([p_b4, p_jax], [(1, 2), {2, 3}])
+        assert_rank([p_b4, p_b8], 2)
+
+        assert_shape(p_b4, (sym_b, None))
+        assert_shape(p_b4, (SymInt(2), {4, 8}))
+        assert_shape(p_b4, ("B", (4, 8)))
+        assert_shape(p_jax, ("B", ..., 6))
+        assert_shape([p_b4, p_b8], [("B", 4), ("B", 8)])
+        assert_shape([p_b4, ZeroArray.zeros((2, 4))], ("B", 4))
+
+        assert_axis_dimension(p_b4, 0, 2)
+        assert_axis_dimension(p_b4, 1, 4)
+        assert_axis_dimension_gt(p_b4, 0, 1)
+        assert_axis_dimension_gt(p_b4, 1, 2)
+
+        assert_equal_shape([p_b4, ZeroArray.zeros((2, 4))])
+        assert_equal_shape([ZeroArray.zeros((2, 4)), p_b4])
+        assert_equal_shape([p_b4, ProxyTensor("p_n4", ("N", 4), dtype="float32")])
+        assert_equal_shape([p_b4, p_b8], dims=0)
+        assert_equal_shape_prefix([p_b4, p_jax], 2)
+        assert_equal_shape_suffix([p_b4, ZeroArray.zeros((3, 4))], 1)
+
+        # Chunking >16 ProxyTensor operands across two chex::AssertEqualShape nodes (max_inputs=16)
+        many_proxies = [ProxyTensor(f"mp_{idx}", ("B", 4), dtype="float32") for idx in range(18)]
+        assert_equal_shape(many_proxies)
+
+        # Immediate trace-time rejection of statically incompatible ranks, concrete dims, or affine contradictions
+        with pytest.raises(AssertionError, match="Expected rank"):
+            assert_rank(p_b4, 3)
+        with pytest.raises(AssertionError, match="does not match expected pattern"):
+            assert_shape(p_b4, ("B", 9))
+        with pytest.raises(AssertionError, match="does not match expected pattern"):
+            assert_shape(p_b4, (-1, 4))
+        with pytest.raises(AssertionError, match="does not match expected pattern"):
+            assert_shape(p_b4, ({-2, -1}, 4))
+        with pytest.raises(AssertionError, match="equal to -1"):
+            assert_axis_dimension(p_b4, 0, -1)
+        with pytest.raises(AssertionError, match="equal to 9"):
+            assert_axis_dimension(p_b4, 1, 9)
+        with pytest.raises(AssertionError, match="different shapes"):
+            assert_equal_shape([ZeroArray.zeros((2, 3)), ZeroArray.zeros((2, 3, 4))])
+        with pytest.raises(AssertionError, match="different shapes"):
+            assert_equal_shape([p_b4, ZeroArray.zeros((2, 4)), ZeroArray.zeros((8, 4))])
+        with pytest.raises(AssertionError, match="Dimension 0 mismatch"):
+            assert_equal_shape([p_b4, ZeroArray.zeros((2, 9)), ZeroArray.zeros((8, 9))], dims=0)
+
+        p_plus1 = ProxyTensor("p_plus1", (sym_b + 1, 4), dtype="float32")
+        with pytest.raises(AssertionError, match="different shapes"):
+            assert_equal_shape([p_b4, p_plus1])
+        with pytest.raises(AssertionError, match="does not match expected pattern"):
+            assert_shape([p_b4, p_plus1], [("K", 4), ("K", 4)])
+
+        session.graph.outputs = ["p_b4"]
+
+    cleaned_graph = eliminate_dead_nodes(session.graph)
+    chex_ops = [n.op_type for n in cleaned_graph.nodes.values() if n.domain == "chex"]
+    assert "AssertRank" in chex_ops
+    assert "AssertShape" in chex_ops
+    assert chex_ops.count("AssertEqualShape") >= 5
+
+    acyclic_res = prove_acyclic_sorted(cleaned_graph)
+    assert isinstance(acyclic_res, Ok)
+    schema_res = upgrade_to_schema_valid(acyclic_res.value)
+    assert isinstance(schema_res, Valid)
+    proven_aot = schema_res.value
+    assert isinstance(proven_aot, ProvenGraph)
+
+    # Execute proven AoT graph with concrete B=2 tensors
+    ct_2x4 = CompilerTensor([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]], TensorConfig(shape=(2, 4), dtype="float32"))
+    ct_2x8 = CompilerTensor([[0.0] * 8, [1.0] * 8], TensorConfig(shape=(2, 8), dtype="float32"))
+    ct_2x4x6 = CompilerTensor([[[1.0] * 6] * 4] * 2, TensorConfig(shape=(2, 4, 6), dtype="float32"))
+    eval_inputs: dict[str, CompilerTensor] = {
+        "p_b4": ct_2x4,
+        "p_b8": ct_2x8,
+        "p_jax": ct_2x4x6,
+        "p_n4": ct_2x4,
+    }
+    for idx in range(18):
+        eval_inputs[f"mp_{idx}"] = ct_2x4
+    eval_res = evaluate_graph(proven_aot, eval_inputs)
+    assert "p_b4" in eval_res
+
+    # 4. Exhaustive runtime handler coverage for AssertAllFinite, AssertRank, AssertShape, and AssertEqualShape
+    assert _runtime_chex_assert_all_finite(None) is None
+    assert _runtime_chex_assert_rank(None) is None
+    assert _runtime_chex_assert_shape(None) is None
+    assert _runtime_chex_assert_equal_shape(None) is None
+    assert _runtime_chex_assert_equal_shape(None, ct_2x4) is ct_2x4
+
+    assert _runtime_chex_assert_rank(None, ct_2x4, expected_ranks=2) is ct_2x4
+    assert _runtime_chex_assert_rank(None, ct_2x4, expected_ranks=[1, 2]) is ct_2x4
+    assert _runtime_chex_assert_rank(None, ct_2x4) is ct_2x4
+    with pytest.raises(AssertionError, match="Expected rank 3"):
+        _runtime_chex_assert_rank(None, ct_2x4, expected_ranks=3)
+    with pytest.raises(AssertionError, match="Expected rank in"):
+        _runtime_chex_assert_rank(None, ct_2x4, expected_ranks=[1, 3])
+
+    assert _runtime_dim_matches_attr(2, True, {}) is False
+    assert _runtime_chex_assert_shape(None, ct_2x4) is ct_2x4
+    assert _runtime_chex_assert_shape(None, ct_2x4x6, expected_shapes=[2, "..."]) is ct_2x4x6
+    assert _runtime_chex_assert_shape(None, ct_2x4x6, expected_shapes=[2, "...", 6]) is ct_2x4x6
+    assert _runtime_chex_assert_shape(None, ct_2x4, expected_shapes=["B", [4, 8]]) is ct_2x4
+    assert (
+        _runtime_chex_assert_shape(
+            None, CompilerTensor([[1.0, 2.0], [3.0, 4.0]], TensorConfig(shape=(2, 2))), expected_shapes=["B", "B"]
+        )
+        is not None
+    )
+    with pytest.raises(AssertionError, match="shorter than expected pattern"):
+        _runtime_chex_assert_shape(None, ct_2x4, expected_shapes=[2, 4, "...", 6])
+    with pytest.raises(AssertionError, match="prefix does not match"):
+        _runtime_chex_assert_shape(None, ct_2x4x6, expected_shapes=[9, "...", 6])
+    with pytest.raises(AssertionError, match="suffix does not match"):
+        _runtime_chex_assert_shape(None, ct_2x4x6, expected_shapes=[2, "...", 9])
+    with pytest.raises(AssertionError, match="rank does not match"):
+        _runtime_chex_assert_shape(None, ct_2x4, expected_shapes=[2, 4, 6])
+    with pytest.raises(AssertionError, match="does not match expected"):
+        _runtime_chex_assert_shape(None, ct_2x4, expected_shapes=["B", "B"])
+
+    assert _runtime_chex_assert_equal_shape(None, ct_2x4, ct_2x4) is ct_2x4
+    assert _runtime_chex_assert_equal_shape(None, ct_2x4, ct_2x8, dims=[0]) is ct_2x4
+    with pytest.raises(AssertionError, match="different shapes"):
+        _runtime_chex_assert_equal_shape(None, ct_2x4, ct_2x8)
+    with pytest.raises(AssertionError, match="different shapes along dims"):
+        _runtime_chex_assert_equal_shape(None, ct_2x4, ct_2x8, dims=[1])
+    with pytest.raises(AssertionError, match="different shapes along dims"):
+        _runtime_chex_assert_equal_shape(None, ct_2x4x6, ct_2x4, dims=[2])
+
+    disable_asserts()
+    try:
+        nan_1d = CompilerTensor([float("nan")], TensorConfig(shape=(1,), dtype="float32"))
+        assert _runtime_chex_assert_all_finite(None, nan_1d) is nan_1d
+        assert _runtime_chex_assert_rank(None, ct_2x4, expected_ranks=99) is ct_2x4
+        assert _runtime_chex_assert_shape(None, ct_2x4, expected_shapes=[99]) is ct_2x4
+        assert _runtime_chex_assert_equal_shape(None, ct_2x4, ct_2x8) is ct_2x4
+    finally:
+        enable_asserts()

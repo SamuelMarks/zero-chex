@@ -11,6 +11,7 @@ from ml_switcheroo_compiler.core.errors import (
     format_compiler_domain_error,
 )
 from ml_switcheroo_ir import (
+    DimensionType,
     Eq,
     Err,
     Invalid,
@@ -26,6 +27,7 @@ _R = TypeVar("_R")
 _T = TypeVar("_T")
 
 FormatVar: TypeAlias = int | float | complex | bool | str
+ErrorShapeDim: TypeAlias = DimensionType
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,7 +75,7 @@ class ShapeRankDomainFault:
         operation: Diagnostic message describing the failed shape/rank invariant.
     """
 
-    actual_shape: tuple[int, ...]
+    actual_shape: tuple[ErrorShapeDim, ...]
     expected_pattern: str
     operation: str
 
@@ -91,7 +93,7 @@ class AxisDimensionDomainFault:
 
     axis: int
     ndim: int
-    actual_dim: int | None
+    actual_dim: ErrorShapeDim | None
     expected_desc: str
 
 

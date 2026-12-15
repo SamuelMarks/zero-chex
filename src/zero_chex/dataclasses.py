@@ -6,7 +6,7 @@ import collections.abc
 import dataclasses
 import functools
 from collections.abc import Callable, Iterator, Sequence
-from typing import Protocol, TypeGuard, TypeVar, overload
+from typing import ClassVar, Protocol, TypeGuard, TypeVar, overload
 
 from typing_extensions import dataclass_transform
 
@@ -31,7 +31,7 @@ class _KwOnlyInitProtocol(Protocol[T_contra]):
         ...
 
 
-def _get_field_names(instance: MappableDataclassProtocol | DataclassInstanceProtocol) -> tuple[str, ...]:
+def _get_field_names(instance: DataclassInstanceProtocol) -> tuple[str, ...]:
     """Return the declared dataclass field names for an instance.
 
     Args:
@@ -40,11 +40,10 @@ def _get_field_names(instance: MappableDataclassProtocol | DataclassInstanceProt
     Returns:
         Tuple of declared field name strings.
     """
-    assert isinstance(instance, DataclassInstanceProtocol)
     return tuple(f.name for f in dataclasses.fields(instance))
 
 
-def _get_field_values(instance: MappableDataclassProtocol | DataclassInstanceProtocol) -> tuple[PyTree, ...]:
+def _get_field_values(instance: DataclassInstanceProtocol) -> tuple[PyTree, ...]:
     """Extract declared dataclass field values shallowly in declaration order.
 
     Args:
@@ -55,7 +54,6 @@ def _get_field_values(instance: MappableDataclassProtocol | DataclassInstancePro
     """
     import operator
 
-    assert isinstance(instance, DataclassInstanceProtocol)
     values: list[PyTree] = []
     for f in dataclasses.fields(instance):
         try:
@@ -75,11 +73,15 @@ def _extract_dataclass_fields(instance: MappableDataclassProtocol | DataclassIns
     Returns:
         Dictionary mapping each declared dataclass field name to its current value.
     """
+    if isinstance(instance, MappableDataclassProtocol):
+        return dict(zip(instance.chex_mappable_fields(), instance.chex_field_values(), strict=False))
     return dict(zip(_get_field_names(instance), _get_field_values(instance), strict=False))
 
 
 class MappableDataclassMixin(collections.abc.Mapping[str, PyTree]):
     """Mixin class providing dictionary-like Mapping behavior and MappableDataclassProtocol."""
+
+    __dataclass_fields__: ClassVar[dict[str, dataclasses.Field[PyTree]]]
 
     def chex_mappable_fields(self) -> tuple[str, ...]:
         """Return the ordered tuple of declared dataclass field names.
@@ -123,11 +125,15 @@ class MappableDataclassMixin(collections.abc.Mapping[str, PyTree]):
 
         Returns:
             Reconstructed dataclass instance.
+
+        Raises:
+            TypeError: If ``cls`` is not a dataclass type.
         """
-        assert dataclasses.is_dataclass(cls)
+        if not dataclasses.is_dataclass(cls):
+            raise TypeError(f"{cls.__name__} is not a dataclass.")
         field_names = tuple(f.name for f in dataclasses.fields(cls))
         kwargs = dict(zip(field_names, iterable, strict=False))
-        return cls(**kwargs)
+        return functools.partial(cls, **kwargs)()
 
     def __getitem__(self, key: str) -> PyTree:
         """Retrieve a dataclass field value by field name.
@@ -172,10 +178,11 @@ class MappableDataclassMixin(collections.abc.Mapping[str, PyTree]):
             A new dataclass instance with updated values.
 
         Raises:
-            TypeError: If an unknown field name is provided in changes.
+            TypeError: If ``self`` is not a mappable/dataclass instance or an unknown field name is provided.
         """
         cls_type: type[T] = type(self)
-        assert isinstance(self, (MappableDataclassProtocol, DataclassInstanceProtocol))
+        if not isinstance(self, (MappableDataclassProtocol, DataclassInstanceProtocol)):
+            raise TypeError(f"{cls_type.__name__} is not a dataclass instance.")
         field_map = _extract_dataclass_fields(self)
         for k, v in changes.items():
             if k not in field_map:
@@ -259,7 +266,12 @@ def _register_dataclass_pytree(dc_cls: type[T]) -> None:
 
     Args:
         dc_cls: The dataclass class to register.
+
+    Raises:
+        TypeError: If ``dc_cls`` is neither a dataclass nor a ``MappableDataclassProtocol`` class.
     """
+    if not _is_registrable_dataclass_cls(dc_cls):
+        raise TypeError(f"{dc_cls.__name__} is not a registrable dataclass.")
 
     def _flatten(
         obj: MappableDataclassProtocol | DataclassInstanceProtocol,
@@ -291,11 +303,8 @@ def _register_dataclass_pytree(dc_cls: type[T]) -> None:
             New dataclass instance.
         """
         kwargs = dict(zip(aux_data, children, strict=False))
-        inst = functools.partial(dc_cls, **kwargs)()
-        assert isinstance(inst, (MappableDataclassProtocol, DataclassInstanceProtocol))
-        return inst
+        return functools.partial(dc_cls, **kwargs)()
 
-    assert _is_registrable_dataclass_cls(dc_cls)
     register_custom_pytree_node(dc_cls, _flatten, _unflatten)
 
 

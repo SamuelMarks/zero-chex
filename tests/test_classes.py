@@ -488,3 +488,35 @@ def test_variants_and_testcase() -> None:
     eco_case = EcosystemVariantTest()
     eco_out = eco_case.run_ecosystem()
     assert eco_out.shape == (1, 2)
+
+    from unittest.mock import patch
+
+    from zero_chex.dataclasses import MappableDataclassMixin, _register_dataclass_pytree
+    from zero_chex.variants import _invoke_placed_target
+
+    class _PlainMappableSub(MappableDataclassMixin):
+        """Non-dataclass subclass of MappableDataclassMixin testing defensive TypeError guards."""
+
+    with pytest.raises(TypeError, match="is not a dataclass"):
+        _PlainMappableSub._make(())
+    with pytest.raises(TypeError, match="is not a dataclass instance"):
+        MappableDataclassMixin.replace(42)
+    with pytest.raises(TypeError, match="is not a registrable dataclass"):
+        _register_dataclass_pytree(int)
+
+    def _dummy_target(x: int) -> int:
+        """Identity helper for _invoke_placed_target guard test.
+
+        Args:
+            x: Input integer.
+
+        Returns:
+            Unchanged integer.
+        """
+        return x
+
+    with (
+        patch("zero_chex.variants._is_device_placed_target", return_value=False),
+        pytest.raises(TypeError, match="Expected callable variant target"),
+    ):
+        _invoke_placed_target(_dummy_target, (1,), {})

@@ -1,4 +1,4 @@
-"""ml-switcheroo-compiler v0.0.4 FrontendDialectContract, CheckedIso, and Codec witnesses for zero-chex."""
+"""ml-switcheroo-compiler v0.0.5 FrontendDialectContract, CheckedIso, and Codec witnesses for zero-chex."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from ml_switcheroo_compiler.contracts import (
     TensorTree,
     verify_frontend_dialect_laws,
 )
+from ml_switcheroo_compiler.core import EagerMode
 from ml_switcheroo_compiler.core.device import Device as CompilerDevice
 from ml_switcheroo_compiler.core.dtype import (
     DType as CompilerDType,
@@ -136,7 +137,8 @@ def _zero_array_to_compiler_tensor(arr: ZeroArray) -> Result[CompilerDomainError
     dt_res = _resolve_zero_array_compiler_dtype(arr)
     if isinstance(dt_res, Err):
         return dt_res
-    built = _compiler_array(arr.tolist(), dtype=dt_res.value)
+    with EagerMode():
+        built = _compiler_array(arr.tolist(), dtype=dt_res.value)
     if built.shape != arr.shape:
         return Ok(arr.to_jax_array()._tensor)
     return Ok(built)

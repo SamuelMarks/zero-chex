@@ -9,11 +9,25 @@ from types import EllipsisType
 from typing import ClassVar, Protocol, TypeAlias, Union, runtime_checkable
 
 import zero_jax.numpy as jnp
+from ml_switcheroo_compiler.core import EagerMode as _EagerMode
 from ml_switcheroo_compiler.core.dtype import DType as CompilerDType
 from ml_switcheroo_compiler.core.tensor import Tensor as CompilerTensor
-from ml_switcheroo_ir import DType, LogicalNode, PartitionSpec, SymInt, SymNode, TensorShape, TensorSpec
+from ml_switcheroo_compiler.ops import array as _compiler_array
+from ml_switcheroo_compiler.tracing.tracer import ProxyTensor
+from ml_switcheroo_ir import (
+    DimensionType,
+    DType,
+    LogicalNode,
+    PartitionSpec,
+    SymInt,
+    SymNode,
+    TensorShape,
+    TensorSpec,
+)
 from zero_jax.numpy import ndarray as JaxNdarray
 from zero_jax.sharding import NamedSharding, SingleDeviceSharding
+
+ShapeDim: TypeAlias = DimensionType
 
 
 @runtime_checkable
@@ -257,7 +271,7 @@ class ShapeOnlyProtocol(Protocol):
     """Protocol for lightweight array-like objects that expose at least a shape tuple."""
 
     @property
-    def shape(self) -> tuple[int, ...] | TensorShape:
+    def shape(self) -> tuple[ShapeDim, ...] | TensorShape:
         """Return the shape tuple of the array-like object."""
         ...
 
@@ -447,19 +461,23 @@ def _flatten_nested_data(
         ValueError: If nested sequences have ragged (inconsistent) sub-shapes.
     """
     if isinstance(data, CompilerTensor):
-        raw_arr = data.to_backend_array().tolist()
+        raw_arr: NestedScalarSequence | Scalar = data.to_backend_array().tolist()
         if isinstance(raw_arr, (int, float, complex, bool)):
             return [raw_arr], tuple(int(d) for d in data.shape)
-        assert isinstance(raw_arr, Sequence)
         flat_ct, _ = _flatten_nested_data(raw_arr)
         return flat_ct, tuple(int(d) for d in data.shape)
     if isinstance(data, ArrayProtocol) and isinstance(data, ToListProtocol):
         return list(data.to_list()), tuple(int(d) for d in data.shape)
-    if isinstance(data, (JaxNdarray, NestedToListArrayProtocol)):
+    if isinstance(data, JaxNdarray):
+        raw_jax: NestedScalarSequence | Scalar = data._tensor.to_backend_array().tolist()
+        if isinstance(raw_jax, (int, float, complex, bool)):
+            return [raw_jax], tuple(int(d) for d in data.shape)
+        flat_jax, _ = _flatten_nested_data(raw_jax)
+        return flat_jax, tuple(int(d) for d in data.shape)
+    if isinstance(data, NestedToListArrayProtocol):
         nested = data.tolist()
         if isinstance(nested, (int, float, complex, bool)):
             return [nested], tuple(int(d) for d in data.shape)
-        assert isinstance(nested, Sequence)
         flat_arr, _ = _flatten_nested_data(nested)
         return flat_arr, tuple(int(d) for d in data.shape)
     if isinstance(data, (int, float, complex, bool)):
@@ -574,12 +592,10 @@ class ZeroArray:
             )
         )
         raw_nested = self.tolist()
-        raw_jax_arr = jnp.asarray(raw_nested, dtype=dt_str)
-        assert isinstance(raw_jax_arr, JaxNdarray)
+        with _EagerMode():
+            raw_jax_arr = jnp.ndarray(_compiler_array(raw_nested, dtype=dt_str))
         if raw_jax_arr.shape != self._shape:
-            reshaped_arr = raw_jax_arr.reshape(self._shape)
-            assert isinstance(reshaped_arr, JaxNdarray)
-            return reshaped_arr
+            return raw_jax_arr.reshape(self._shape)
         return raw_jax_arr
 
     @classmethod
@@ -945,6 +961,7 @@ class ChexifyChecks:
 Array: TypeAlias = (
     ZeroArray
     | CompilerTensor
+    | ProxyTensor
     | JaxNdarray
     | NestedToListArrayProtocol
     | ArrayMetadataDescriptorProtocol
@@ -967,7 +984,7 @@ Numeric: TypeAlias = (
     | SymInt
     | SymNode
 )
-Shape: TypeAlias = Sequence[int] | TensorShape
+Shape: TypeAlias = Sequence[ShapeDim] | TensorShape
 ArrayDType: TypeAlias = DType | CompilerDType | DTypeLikeProtocol | str | type[Scalar] | type[str]
 PRNGKey: TypeAlias = tuple[int, int] | Array
 LeafValue: TypeAlias = (
@@ -1019,7 +1036,7 @@ PyTree: TypeAlias = Union[
     StateMappingProtocol,
 ]
 
-TDimMatcher: TypeAlias = int | set[int] | tuple[int, ...] | str | EllipsisType | None
+TDimMatcher: TypeAlias = int | set[int] | tuple[int, ...] | str | SymInt | SymNode | EllipsisType | None
 TShapeMatcher: TypeAlias = Sequence[TDimMatcher]
 
 
@@ -1064,6 +1081,7 @@ def is_array(val: PyTree) -> bool:
         val,
         (
             ArrayProtocol,
+            ProxyTensor,
             VariableLeafProtocol,
             NestedToListArrayProtocol,
             ArrayMetadataDescriptorProtocol,
@@ -1110,15 +1128,19 @@ __all__ = [
     "PRNGKey",
     "PartitionSpec",
     "PmapSharding",
+    "ProxyTensor",
     "PyTree",
     "PyTreeDef",
     "Scalar",
     "Shape",
+    "ShapeDim",
     "ShapeOnlyProtocol",
     "ShardingAttrProtocol",
     "ShardingProtocol",
     "SingleDeviceSharding",
     "StateMappingProtocol",
+    "SymInt",
+    "SymNode",
     "TDimMatcher",
     "TShapeMatcher",
     "TaylorScalarProtocol",

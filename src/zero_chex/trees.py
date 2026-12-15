@@ -6,15 +6,23 @@ import math
 import struct
 from collections.abc import Callable, Sequence
 
-from ml_switcheroo_ir import Err, TensorSpec
+from ml_switcheroo_ir import Err, Invalid, NonEmpty, TensorSpec, Valid, Validation
 
 from zero_chex._algebra.errors import (
     PyTreeLeafDomainFault,
+    ZeroChexDomainError,
     format_zero_chex_error,
     raise_chex_domain_error,
+    raise_chex_validation_boundary,
 )
 from zero_chex._src.asserts_internal import (
     are_asserts_enabled,
+    dispatch_chex_ir_assertion,
+    eager_tensor_all_finite,
+    eager_tensors_all_close,
+    emit_chex_ir_assertion,
+    extract_traced_proxy,
+    try_leaf_to_eager_compiler_tensor,
 )
 from zero_chex._src.asserts_internal import (
     dtypes_match as _dtypes_match,
@@ -47,7 +55,12 @@ from zero_chex._src.tree_util import (
     tree_map,
     tree_structure,
 )
-from zero_chex.assertions import _match_single_shape_result, _to_dim_matcher_list
+from zero_chex.assertions import (
+    _match_single_shape_result,
+    _serialize_shape_pattern_attr,
+    _shapes_compatible,
+    _to_dim_matcher_list,
+)
 from zero_chex.types import (
     ArrayMetadataDescriptorProtocol,
     ArrayProtocol,
@@ -55,8 +68,10 @@ from zero_chex.types import (
     LeafValue,
     MetadataArrayProtocol,
     NestedToListArrayProtocol,
+    ProxyTensor,
     PyTree,
     Scalar,
+    ShapeDim,
     ShapeOnlyProtocol,
     TShapeMatcher,
     VariableLeafProtocol,
@@ -122,7 +137,11 @@ def _leaf_close(
     Returns:
         True if all corresponding elements are close within tolerance.
     """
-    if _get_shape(l1) != _get_shape(l2):
+    ct1 = try_leaf_to_eager_compiler_tensor(l1)
+    ct2 = try_leaf_to_eager_compiler_tensor(l2)
+    if ct1 is not None and ct2 is not None:
+        return eager_tensors_all_close(ct1, ct2, rtol=rtol, atol=atol, equal_nan=equal_nan)
+    if not _shapes_compatible(_get_shape(l1), _get_shape(l2)):
         return False
     s1 = _extract_flat_scalars(l1)
     s2 = _extract_flat_scalars(l2)
@@ -229,7 +248,7 @@ def _leaf_close_ulp(l1: LeafValue, l2: LeafValue, maxulp: int = 1, equal_nan: bo
     Returns:
         True if all corresponding elements are within maxulp ULPs.
     """
-    if _get_shape(l1) != _get_shape(l2):
+    if not _shapes_compatible(_get_shape(l1), _get_shape(l2)):
         return False
     s1 = _extract_flat_scalars(l1)
     s2 = _extract_flat_scalars(l2)
@@ -268,7 +287,7 @@ def _leaf_equal(l1: LeafValue, l2: LeafValue, strict: bool = False, equal_nan: b
     Returns:
         True if leaves are equal.
     """
-    if _get_shape(l1) != _get_shape(l2):
+    if not _shapes_compatible(_get_shape(l1), _get_shape(l2)):
         return False
     if strict:
         dt1 = _get_type(l1)
@@ -321,6 +340,60 @@ def _both_leaves_identical_nans(
     )
 
 
+def check_trees_all_finite_validation(
+    *trees: PyTree,
+) -> Validation[NonEmpty[ZeroChexDomainError], None]:
+    """Validate finiteness across PyTrees via ``chex::AssertAllFinite`` (AoT) and compiler ops (eager).
+
+    Never calls ``.to_backend_array()`` or ``.tolist()`` on traced ``ProxyTensor``-backed leaves;
+    instead emits a side-effecting ``LogicalNode(op_type="AssertAllFinite", domain="chex")`` into
+    the active ``LogicalGraph``. In eager mode, ``CompilerTensor``, ``JaxNdarray``, and ``ZeroArray``
+    leaves are evaluated via ``ml_switcheroo_compiler.ops`` (``isfinite`` + ``all``).
+
+    Args:
+        *trees: One or more PyTrees whose leaves are validated for finiteness.
+
+    Returns:
+        ``Valid(None)`` when all eager leaves are finite (and traced proxies have been recorded),
+        or ``Invalid(NonEmpty[ZeroChexDomainError])`` accumulating leaf finiteness faults.
+    """
+    faults: list[ZeroChexDomainError] = []
+    for tree_like in trees:
+        path_leaves, _ = tree_flatten_with_path(tree_like)
+        for path, leaf in path_leaves:
+            proxy = extract_traced_proxy(leaf)
+            if proxy is not None:
+                emit_chex_ir_assertion("AssertAllFinite", [proxy])
+                continue
+            eager_ct = try_leaf_to_eager_compiler_tensor(leaf)
+            if eager_ct is not None:
+                if not eager_tensor_all_finite(eager_ct):
+                    faults.append(
+                        PyTreeLeafDomainFault(
+                            path=_format_path(path),
+                            detail=f"Tree contains non-finite value at {_format_path(path)}.",
+                        )
+                    )
+                continue
+            for val in _extract_flat_scalars(leaf):
+                is_finite = (
+                    (math.isfinite(val.real) and math.isfinite(val.imag))
+                    if isinstance(val, complex)
+                    else math.isfinite(float(val))
+                )
+                if not is_finite:
+                    faults.append(
+                        PyTreeLeafDomainFault(
+                            path=_format_path(path),
+                            detail=f"Tree contains non-finite value {val!r} at {_format_path(path)}.",
+                        )
+                    )
+                    break
+    if faults:
+        return Invalid(NonEmpty(head=faults[0], tail=tuple(faults[1:])))
+    return Valid(None)
+
+
 def assert_tree_all_finite(
     tree_like: PyTree,
     *,
@@ -343,28 +416,13 @@ def assert_tree_all_finite(
     """
     if not are_asserts_enabled():
         return
-    path_leaves, _ = tree_flatten_with_path(tree_like)
-    for path, leaf in path_leaves:
-        scalars = _extract_flat_scalars(leaf)
-        for val in scalars:
-            if isinstance(val, complex):
-                if not (math.isfinite(val.real) and math.isfinite(val.imag)):
-                    _raise_chex_error(
-                        f"Tree contains non-finite value {val!r} at {_format_path(path)}.",
-                        custom_message=custom_message,
-                        custom_message_format_vars=custom_message_format_vars,
-                        include_default_message=include_default_message,
-                        exception_type=exception_type,
-                    )
-            else:
-                if not math.isfinite(float(val)):
-                    _raise_chex_error(
-                        f"Tree contains non-finite value {val!r} at {_format_path(path)}.",
-                        custom_message=custom_message,
-                        custom_message_format_vars=custom_message_format_vars,
-                        include_default_message=include_default_message,
-                        exception_type=exception_type,
-                    )
+    raise_chex_validation_boundary(
+        check_trees_all_finite_validation(tree_like),
+        custom_message=custom_message,
+        custom_message_format_vars=custom_message_format_vars,
+        include_default_message=include_default_message,
+        exception_type=exception_type,
+    )
 
 
 def assert_tree_no_nans(
@@ -437,6 +495,7 @@ def assert_tree_has_only_ndarrays(
                 inner,
                 (
                     ArrayProtocol,
+                    ProxyTensor,
                     NestedToListArrayProtocol,
                     ArrayMetadataDescriptorProtocol,
                     TensorSpec,
@@ -522,7 +581,7 @@ def assert_tree_shape(
     if not are_asserts_enabled():
         return
     pattern = _to_dim_matcher_list(expected_shape)
-    bindings: dict[str, int] = {}
+    bindings: dict[str, ShapeDim] = {}
     path_leaves, _ = tree_flatten_with_path(tree)
     for path, leaf in path_leaves:
         match_res = _match_single_shape_result(_get_shape(leaf), pattern, bindings)
@@ -537,6 +596,9 @@ def assert_tree_shape(
                 include_default_message=include_default_message,
                 exception_type=exception_type,
             )
+    serialized_pat = _serialize_shape_pattern_attr(pattern)
+    for _path, leaf in path_leaves:
+        dispatch_chex_ir_assertion("AssertShape", [leaf], attributes={"expected_shapes": serialized_pat})
 
 
 def assert_tree_shape_prefix(
@@ -567,7 +629,7 @@ def assert_tree_shape_prefix(
     path_leaves, _ = tree_flatten_with_path(tree)
     for path, leaf in path_leaves:
         s = _get_shape(leaf)
-        if len(s) < len(prefix) or s[: len(prefix)] != prefix:
+        if len(s) < len(prefix) or not _shapes_compatible(s[: len(prefix)], prefix):
             _raise_chex_error(
                 f"Leaf shape {s} at {_format_path(path)} does not start with expected prefix {prefix}.",
                 custom_message=custom_message,
@@ -607,7 +669,7 @@ def assert_tree_shape_suffix(
         s = _get_shape(leaf)
         if not suffix:
             continue
-        if len(s) < len(suffix) or s[-len(suffix) :] != suffix:
+        if len(s) < len(suffix) or not _shapes_compatible(s[-len(suffix) :], suffix):
             _raise_chex_error(
                 f"Leaf shape {s} at {_format_path(path)} does not end with expected suffix {suffix}.",
                 custom_message=custom_message,
@@ -897,7 +959,34 @@ def assert_trees_all_equal_dtypes(
                 )
 
 
-assert_trees_all_finite = assert_tree_all_finite
+def assert_trees_all_finite(
+    *trees: PyTree,
+    custom_message: str | None = None,
+    custom_message_format_vars: Sequence[Scalar | str] = (),
+    include_default_message: bool = True,
+    exception_type: type[Exception] = AssertionError,
+) -> None:
+    """Assert that all numeric and array leaves across one or more PyTrees contain only finite values.
+
+    Args:
+        *trees: One or more PyTrees to inspect for NaN or Inf values.
+        custom_message: Optional user-supplied error message or format string.
+        custom_message_format_vars: Positional format arguments interpolated into custom_message.
+        include_default_message: Whether to include the default error message alongside custom_message.
+        exception_type: Exception class to raise on failure.
+
+    Raises:
+        Exception: If any leaf across ``trees`` contains a non-finite value.
+    """
+    if not are_asserts_enabled():
+        return
+    raise_chex_validation_boundary(
+        check_trees_all_finite_validation(*trees),
+        custom_message=custom_message,
+        custom_message_format_vars=custom_message_format_vars,
+        include_default_message=include_default_message,
+        exception_type=exception_type,
+    )
 
 
 def assert_trees_all_equal_shapes(
@@ -922,7 +1011,7 @@ def assert_trees_all_equal_shapes(
     if not are_asserts_enabled():
         return
     assert_trees_all_equal_comparator(
-        lambda l1, l2: _get_shape(l1) == _get_shape(l2),
+        lambda l1, l2: _shapes_compatible(_get_shape(l1), _get_shape(l2)),
         lambda l1, l2: f"Leaf shapes do not match: {_get_shape(l1)} != {_get_shape(l2)}",
         *trees,
         custom_message=custom_message,
@@ -1020,5 +1109,6 @@ __all__ = [
     "assert_trees_all_equal_sizes",
     "assert_trees_all_equal_structs",
     "assert_trees_all_finite",
+    "check_trees_all_finite_validation",
     "tree_map",
 ]

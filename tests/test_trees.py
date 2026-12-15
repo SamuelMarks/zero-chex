@@ -802,3 +802,276 @@ def test_cross_ecosystem_pytree_integration(tmp_path: pathlib.Path) -> None:
     assert_trees_all_close(rbox1, rebuilt1)
     mapped_rbox = tree_map(_identity_leaf, rbox1)
     assert isinstance(mapped_rbox, _JaxRecordBox) and mapped_rbox.record_id == 101
+
+
+def test_eager_ir_and_aot_proxy_tensor_tree_assertions() -> None:
+    """Verify eager compiler-op IR routing and AoT ProxyTensor chex::AssertAllFinite / AssertShape emission."""
+    from ml_switcheroo_compiler.core.dtype import DType as CompilerDType
+    from ml_switcheroo_compiler.core.errors import CompilerError
+    from ml_switcheroo_compiler.interpreter.eager_ir import (
+        eager_ir_audit_scope,
+        get_eager_ir_proven_graphs,
+        get_eager_ir_step_count,
+    )
+    from ml_switcheroo_compiler.interpreter.evaluator import evaluate_graph
+    from ml_switcheroo_compiler.tracing.tracer import ProxyTensor, TracerSession
+    from ml_switcheroo_ir import (
+        Invalid,
+        LogicalNode,
+        Ok,
+        ProvenGraph,
+        SymInt,
+        Valid,
+        eliminate_dead_nodes,
+        prove_acyclic_sorted,
+        upgrade_to_schema_valid,
+    )
+
+    from zero_chex import disable_asserts, enable_asserts
+    from zero_chex._src.asserts_internal import extract_flat_scalars
+    from zero_chex.trees import check_trees_all_finite_validation
+    from zero_chex.types import PyTree, VariableLeafProtocol
+
+    class _VarProxyStub:
+        """Structural VariableLeafProtocol wrapper around an eager or traced tensor payload."""
+
+        def __init__(self, payload: PyTree) -> None:
+            """Initialize variable stub.
+
+            Args:
+                payload: Wrapped eager or traced tensor value.
+            """
+            self._payload = payload
+
+        @property
+        def value(self) -> PyTree:
+            """Return wrapped tensor payload."""
+            return self._payload
+
+        def copy(self) -> VariableLeafProtocol:
+            """Return shallow copy of variable stub."""
+            return _VarProxyStub(self._payload)
+
+        def replace(self, value: PyTree | None = None) -> VariableLeafProtocol:
+            """Return variable stub with updated payload.
+
+            Args:
+                value: Optional replacement payload.
+
+            Returns:
+                Updated VariableLeafProtocol stub.
+            """
+            return _VarProxyStub(self._payload if value is None else value)
+
+    class _HostSeqStub:
+        """NestedToListArrayProtocol stub bypassing CompilerTensor lift to test fallback paths."""
+
+        def __init__(self, payload: list[float], shape: tuple[int, ...]) -> None:
+            """Initialize host sequence stub.
+
+            Args:
+                payload: Flat float sequence.
+                shape: Static integer shape tuple.
+            """
+            self._payload = payload
+            self._shape = shape
+
+        @property
+        def shape(self) -> tuple[int, ...]:
+            """Return static shape tuple."""
+            return self._shape
+
+        @property
+        def dtype(self) -> str:
+            """Return canonical dtype name."""
+            return "float32"
+
+        def tolist(self) -> list[float]:
+            """Return host float list."""
+            return list(self._payload)
+
+    # 1. Eager mode finiteness & closeness routed through ml_switcheroo_compiler.ops (get_eager_ir_step_count() > 0)
+    z_fin = ZeroArray([1.0, -2.5], shape=(2,), dtype=DType.float32)
+    ct_fin = CompilerTensor([3.0, 4.0], TensorConfig(shape=(2,), dtype=CompilerDType.float32))
+    j_fin = jnp.array([5.0, 6.0], dtype="float32")
+    with eager_ir_audit_scope():
+        assert_tree_all_finite({"z": z_fin, "ct": ct_fin, "j": j_fin, "v": _VarProxyStub(ct_fin)})
+        assert get_eager_ir_step_count() > 0
+        assert len(get_eager_ir_proven_graphs()) > 0
+
+    with eager_ir_audit_scope():
+        val_ok = check_trees_all_finite_validation({"z": z_fin}, {"ct": ct_fin})
+        assert isinstance(val_ok, Valid)
+        assert get_eager_ir_step_count() > 0
+
+    with eager_ir_audit_scope():
+        val_bad = check_trees_all_finite_validation(
+            {"z_inf": ZeroArray([1.0, float("inf")], shape=(2,), dtype=DType.float32)},
+            {"opaque_nan": ZeroArray([float("nan")], shape=(1,), dtype="unknown_custom_dtype")},
+        )
+        assert isinstance(val_bad, Invalid)
+        assert len(val_bad.errors) == 2
+        assert get_eager_ir_step_count() > 0
+
+    with pytest.raises(AssertionError, match="non-finite"):
+        assert_trees_all_finite(
+            {"a": z_fin},
+            {"a": ZeroArray([1.0, float("nan")], shape=(2,), dtype=DType.float32)},
+        )
+
+    disable_asserts()
+    try:
+        assert_trees_all_finite({"a": ZeroArray([float("nan")], shape=(1,))})
+    finally:
+        enable_asserts()
+
+    # Eager closeness across bool/uint promotion, infinities, NaNs (equal_nan=False vs True), and shape mismatches
+    ct_bool_a = CompilerTensor([True, False], TensorConfig(shape=(2,), dtype=CompilerDType.bool))
+    ct_bool_b = CompilerTensor([True, False], TensorConfig(shape=(2,), dtype=CompilerDType.bool))
+    ct_u32_a = CompilerTensor([10, 20], TensorConfig(shape=(2,), dtype=CompilerDType.uint32))
+    ct_u32_b = CompilerTensor([10, 20], TensorConfig(shape=(2,), dtype=CompilerDType.uint32))
+    with eager_ir_audit_scope():
+        assert_trees_all_close({"b": ct_bool_a, "u": ct_u32_a}, {"b": ct_bool_b, "u": ct_u32_b})
+        assert get_eager_ir_step_count() > 0
+
+    assert_trees_all_close(
+        {"inf": ZeroArray([1.0, float("inf")], shape=(2,))},
+        {"inf": ZeroArray([1.0, float("inf")], shape=(2,))},
+    )
+    with pytest.raises(AssertionError, match="Leaves not close"):
+        assert_trees_all_close(
+            {"inf": ZeroArray([float("inf")], shape=(1,))},
+            {"inf": ZeroArray([float("-inf")], shape=(1,))},
+        )
+    with pytest.raises(AssertionError, match="Leaves not close"):
+        assert_trees_all_close(
+            {"inf": ZeroArray([1.0], shape=(1,))},
+            {"inf": ZeroArray([float("inf")], shape=(1,))},
+        )
+    with pytest.raises(AssertionError, match="Leaves not close"):
+        assert_trees_all_close(
+            {"nan": ZeroArray([1.0, float("nan")], shape=(2,))},
+            {"nan": ZeroArray([1.0, float("nan")], shape=(2,))},
+            equal_nan=False,
+        )
+    with pytest.raises(AssertionError, match="Leaves not close"):
+        assert_trees_all_close({"s": ct_fin}, {"s": CompilerTensor([3.0], TensorConfig(shape=(1,), dtype="float32"))})
+
+    # Fallback _leaf_close shape mismatch when leaves are not CompilerTensor-liftable
+    assert not _leaf_close(_HostSeqStub([1.0, 2.0], (2,)), _HostSeqStub([1.0, 2.0, 3.0], (3,)))
+
+    # extract_flat_scalars on concrete CompilerTensor via assert_tree_no_nans
+    assert_tree_no_nans({"ct": ct_fin})
+    with pytest.raises(AssertionError, match="contains NaN"):
+        assert_tree_no_nans({"ct": CompilerTensor([float("nan")], TensorConfig(shape=(1,), dtype="float32"))})
+
+    # 2. AoT TracerSession: ProxyTensor leaves never call .to_backend_array() and emit chex::Assert*
+    pre_session_proxy = ProxyTensor("x_var_pre", ("B", 4), dtype="custom_opaque_dtype")
+    pre_session_f32 = ProxyTensor("x_pre_f32", ("B", 4), dtype="float32")
+    assert extract_flat_scalars(pre_session_proxy) == []
+
+    with TracerSession(name="ChexTreeAoT") as session:
+        p_raw = ProxyTensor("x_raw", ("B", 4), dtype="float32")
+        p_ct = CompilerTensor(
+            ProxyTensor("x_ct", (SymInt("B"), 4), dtype="float32"),
+            TensorConfig(shape=("B", 4), dtype=CompilerDType.float32),
+        )
+        p_jax = jnp.ndarray(
+            CompilerTensor(
+                ProxyTensor("x_jax", ("B", 4), dtype="float32"),
+                TensorConfig(shape=("B", 4), dtype=CompilerDType.float32),
+            )
+        )
+        p_var = _VarProxyStub(pre_session_proxy)
+
+        # Confirm Wave-2 CompilerTensor(ProxyTensor).to_backend_array() forbids silent zero coercion
+        with pytest.raises(CompilerError):
+            p_ct.to_backend_array()
+
+        # Pre-seed a node ID collision at index 1 (len(nodes) == 1) to verify deterministic collision avoidance
+        session.graph.nodes["chex_assertallfinite_1"] = LogicalNode(
+            id="chex_assertallfinite_1",
+            op_type="Identity",
+            inputs=["x_raw"],
+            outputs=["chex_assertallfinite_1"],
+            shape_metadata=("B", 4),
+        )
+
+        traced_tree: dict[str, PyTree] = {
+            "raw": p_raw,
+            "ct": p_ct,
+            "jax": p_jax,
+            "var": p_var,
+            "pre_f32": pre_session_f32,
+        }
+        assert_tree_has_only_ndarrays(traced_tree)
+        assert_tree_all_finite(traced_tree)
+        assert_trees_all_finite(traced_tree)
+        assert_tree_shape(traced_tree, ("B", 4))
+
+        # Only declare x_raw as a graph output so all chex::Assert* outputs are unreferenced
+        session.graph.outputs = ["x_raw"]
+
+    # Verify chex::AssertAllFinite and chex::AssertShape survive eliminate_dead_nodes and upgrade to ProvenGraph
+    cleaned_graph = eliminate_dead_nodes(session.graph)
+    chex_finite_nodes = [
+        n for n in cleaned_graph.nodes.values() if n.domain == "chex" and n.op_type == "AssertAllFinite"
+    ]
+    chex_shape_nodes = [n for n in cleaned_graph.nodes.values() if n.domain == "chex" and n.op_type == "AssertShape"]
+    assert len(chex_finite_nodes) == 10
+    assert len(chex_shape_nodes) == 5
+    assert "x_var_pre" in cleaned_graph.inputs
+    assert "x_pre_f32" in cleaned_graph.inputs
+    assert cleaned_graph.input_specs["x_var_pre"].dtype == DType.float32
+    assert cleaned_graph.input_specs["x_pre_f32"].dtype == DType.float32
+
+    acyclic_res = prove_acyclic_sorted(cleaned_graph)
+    assert isinstance(acyclic_res, Ok)
+    schema_res = upgrade_to_schema_valid(acyclic_res.value)
+    assert isinstance(schema_res, Valid)
+    proven_aot = schema_res.value
+    assert isinstance(proven_aot, ProvenGraph)
+
+    # Execute the proven AoT graph via evaluate_graph on valid finite inputs vs NaN vs wrong-shape inputs
+    valid_row = [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [9.0, 10.0, 11.0, 12.0]]
+    valid_ct = CompilerTensor(valid_row, TensorConfig(shape=(3, 4), dtype=CompilerDType.float32))
+    eval_out = evaluate_graph(
+        proven_aot,
+        {
+            "x_raw": valid_ct,
+            "x_ct": valid_ct,
+            "x_jax": valid_ct,
+            "x_var_pre": valid_ct,
+            "x_pre_f32": valid_ct,
+        },
+    )
+    assert "x_raw" in eval_out
+
+    nan_ct = CompilerTensor(
+        [[1.0, float("nan"), 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [9.0, 10.0, 11.0, 12.0]],
+        TensorConfig(shape=(3, 4), dtype=CompilerDType.float32),
+    )
+    with pytest.raises(AssertionError, match="non-finite"):
+        evaluate_graph(
+            proven_aot,
+            {
+                "x_raw": valid_ct,
+                "x_ct": nan_ct,
+                "x_jax": valid_ct,
+                "x_var_pre": valid_ct,
+                "x_pre_f32": valid_ct,
+            },
+        )
+
+    wrong_shape_ct = CompilerTensor([[1.0, 2.0], [3.0, 4.0]], TensorConfig(shape=(2, 2), dtype=CompilerDType.float32))
+    with pytest.raises(AssertionError, match="does not match expected"):
+        evaluate_graph(
+            proven_aot,
+            {
+                "x_raw": wrong_shape_ct,
+                "x_ct": valid_ct,
+                "x_jax": valid_ct,
+                "x_var_pre": valid_ct,
+                "x_pre_f32": valid_ct,
+            },
+        )

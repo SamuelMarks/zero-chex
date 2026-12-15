@@ -6,13 +6,34 @@ import functools
 import math
 import re
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Generic, NoReturn, ParamSpec, TypeVar
 
 import zero_jax
+from ml_switcheroo_compiler import ops as _compiler_ops
+from ml_switcheroo_compiler.backends.eager_registry import global_eager_registry
+from ml_switcheroo_compiler.core import EagerMode
 from ml_switcheroo_compiler.core.dtype import DType as CompilerDType
-from ml_switcheroo_ir import DType, Err, Ok, Result, TensorShape, TensorSpec
+from ml_switcheroo_compiler.core.shape import OpValue, is_traced_data
+from ml_switcheroo_compiler.core.tensor import ensure_tensor
+from ml_switcheroo_compiler.interpreter.eager_ir import evaluate_eager_op_ir
+from ml_switcheroo_compiler.tracing.state import global_tracing_state
+from ml_switcheroo_compiler.tracing.tracer import ProxyTensor
+from ml_switcheroo_ir import (
+    AttributeValue,
+    DType,
+    Err,
+    LogicalNode,
+    Ok,
+    Result,
+    SymInt,
+    SymNode,
+    TensorShape,
+    TensorSpec,
+)
 
+from zero_chex._algebra.dialect import ZERO_CHEX_ARRAY_ISO
 from zero_chex._algebra.errors import (
     DevicePlacementDomainFault,
     ZeroChexDomainError,
@@ -40,11 +61,13 @@ from zero_chex.types import (
     NestedToListArrayProtocol,
     PyTree,
     Scalar,
+    ShapeDim,
     ShapeOnlyProtocol,
     TDimMatcher,
     ToListProtocol,
     TShapeMatcher,
     VariableLeafProtocol,
+    ZeroArray,
 )
 
 P = ParamSpec("P")
@@ -394,6 +417,330 @@ def get_err_regex(message: str) -> str:
     return re.escape(message)
 
 
+@dataclass(frozen=True, slots=True)
+class TracedProxyInfo:
+    """Metadata extracted from a traced ``ProxyTensor`` or proxy-backed tensor leaf.
+
+    Attributes:
+        proxy_id: SSA node identifier of the traced ``ProxyTensor`` in the active graph.
+        shape: Symbolic or concrete dimension tuple carried by the traced tensor.
+        dtype: Canonical element dtype string of the traced tensor.
+    """
+
+    proxy_id: str
+    shape: tuple[ShapeDim, ...]
+    dtype: str
+
+
+def normalize_shape_dim(dim: ShapeDim) -> ShapeDim:
+    """Normalize a concrete or symbolic dimension token, folding constant expressions to ``int``.
+
+    Args:
+        dim: Raw dimension entry (``int``, ``str``, ``SymInt``, or ``SymNode``).
+
+    Returns:
+        Concrete ``int`` if ``dim`` is statically constant, otherwise the symbolic token.
+    """
+    if isinstance(dim, int) and not isinstance(dim, bool):
+        return dim
+    if isinstance(dim, SymInt):
+        return int(dim) if dim.is_constant else dim
+    if isinstance(dim, SymNode):
+        return dim.evaluate({}) if dim.is_constant else dim
+    stripped = str(dim).strip()
+    if stripped.isdigit():
+        return int(stripped)
+    return str(dim)
+
+
+def is_valid_shape_dim(dim: ShapeDim) -> bool:
+    """Check whether a dimension token is a valid non-negative integer or symbolic dimension.
+
+    Args:
+        dim: Candidate shape dimension token.
+
+    Returns:
+        True if ``dim`` is a non-boolean ``int >= 0``, symbolic node/wrapper, or non-empty ``str``.
+    """
+    if isinstance(dim, bool):
+        return False
+    if isinstance(dim, int):
+        return dim >= 0
+    if isinstance(dim, str):
+        return bool(dim.strip())
+    return True
+
+
+def are_symbolic_dims_contradictory(lhs: ShapeDim, rhs: ShapeDim) -> bool:
+    """Determine whether two symbolic/concrete dimension tokens are provably unequal for all bindings.
+
+    Uses the ``ml-switcheroo-ir`` polynomial ring so affine contradictions such as ``B`` versus
+    ``B + 1`` (whose difference is the non-zero constant ``-1``) are statically rejected, while
+    unconstrained dynamic tokens such as ``"?"`` or ``("B", "N")`` remain runtime-unifiable.
+
+    Args:
+        lhs: Left dimension expression.
+        rhs: Right dimension expression.
+
+    Returns:
+        True iff ``lhs - rhs`` reduces to a non-zero constant polynomial.
+    """
+    try:
+        node_l = SymNode.to_node(lhs)
+        node_r = SymNode.to_node(rhs)
+    except (TypeError, ValueError):
+        return False
+    poly_l = node_l.to_polynomial()
+    poly_r = node_r.to_polynomial()
+    if poly_l is None or poly_r is None:
+        return False
+    diff = poly_l.sub(poly_r)
+    return diff.is_const() and diff.get_const() != 0
+
+
+def extract_traced_proxy(val: PyTree) -> TracedProxyInfo | None:
+    """Extract ``TracedProxyInfo`` if ``val`` is a ``ProxyTensor`` or proxy-backed tensor/Variable.
+
+    Args:
+        val: Candidate PyTree leaf or tensor argument.
+
+    Returns:
+        ``TracedProxyInfo`` when ``val`` wraps a traced ``ProxyTensor``, otherwise ``None``.
+    """
+    if isinstance(val, VariableLeafProtocol):
+        return extract_traced_proxy(val.value)
+    if isinstance(val, ProxyTensor):
+        return TracedProxyInfo(
+            proxy_id=str(val.id),
+            shape=tuple(normalize_shape_dim(d) for d in val.shape),
+            dtype=str(val.dtype),
+        )
+    if isinstance(val, CompilerTensor) and is_traced_data(val.data):
+        return TracedProxyInfo(
+            proxy_id=str(val.data.id),
+            shape=tuple(normalize_shape_dim(d) for d in val.shape),
+            dtype=str(val.dtype.value),
+        )
+    if isinstance(val, JaxNdarray) and is_traced_data(val._tensor.data):
+        return TracedProxyInfo(
+            proxy_id=str(val._tensor.data.id),
+            shape=tuple(normalize_shape_dim(d) for d in val._tensor.shape),
+            dtype=str(val._tensor.dtype.value),
+        )
+    return None
+
+
+def is_traced_leaf(val: PyTree) -> bool:
+    """Return True if ``val`` is a traced ``ProxyTensor`` or proxy-backed tensor/Variable leaf.
+
+    Args:
+        val: Candidate PyTree leaf.
+
+    Returns:
+        True when ``val`` carries a traced ``ProxyTensor`` payload.
+    """
+    return extract_traced_proxy(val) is not None
+
+
+def emit_chex_ir_assertion(
+    op_type: str,
+    proxies: Sequence[TracedProxyInfo],
+    attributes: Mapping[str, AttributeValue] | None = None,
+) -> str | None:
+    """Emit a side-effecting ``LogicalNode`` in the ``"chex"`` domain into the active ``LogicalGraph``.
+
+    Ensures every upstream ``proxy_id`` is declared in ``active_graph.inputs`` (and ``input_specs``)
+    when not already produced by an earlier node, and respects the Wave-1 ``chex_ops.json`` maximum
+    arity of 16 inputs per node.
+
+    Args:
+        op_type: Canonical ``chex`` operator name (``"AssertAllFinite"``, ``"AssertRank"``,
+            ``"AssertShape"``, or ``"AssertEqualShape"``).
+        proxies: Non-empty sequence of traced ``TracedProxyInfo`` operands.
+        attributes: Optional JSON-safe IR attribute dictionary.
+
+    Returns:
+        The last emitted node identifier when tracing is active, or ``None`` otherwise.
+    """
+    if not global_tracing_state.is_tracing or global_tracing_state.active_graph is None or not proxies:
+        return None
+    active_graph = global_tracing_state.active_graph
+    for proxy in proxies:
+        if proxy.proxy_id not in active_graph.nodes and proxy.proxy_id not in active_graph.inputs:
+            active_graph.inputs.append(proxy.proxy_id)
+            try:
+                ir_dt = DType.from_str(proxy.dtype)
+            except ValueError:
+                ir_dt = DType.float32
+            active_graph.input_specs[proxy.proxy_id] = TensorSpec(shape=proxy.shape, dtype=ir_dt)
+
+    attr_dict: dict[str, AttributeValue] = dict(attributes) if attributes is not None else {}
+    last_node_id: str | None = None
+    step = 15 if len(proxies) > 16 else 16
+    start = 0
+    while start < len(proxies):
+        chunk = proxies[start : start + 16]
+        seq_idx = len(active_graph.nodes)
+        node_id = f"chex_{op_type.lower()}_{seq_idx}"
+        while node_id in active_graph.nodes:
+            seq_idx += 1
+            node_id = f"chex_{op_type.lower()}_{seq_idx}"
+        node = LogicalNode(
+            id=node_id,
+            op_type=op_type,
+            domain="chex",
+            inputs=[p.proxy_id for p in chunk],
+            outputs=[node_id],
+            attributes=dict(attr_dict),
+            shape_metadata=chunk[0].shape,
+        )
+        global_tracing_state.add_node(node)
+        last_node_id = node_id
+        start += step
+    return last_node_id
+
+
+def try_leaf_to_eager_compiler_tensor(leaf: PyTree) -> CompilerTensor | None:
+    """Lift an eager ``CompilerTensor``, ``JaxNdarray``, or numeric ``ZeroArray`` into ``CompilerTensor``.
+
+    Never materializes traced ``ProxyTensor`` leaves and returns ``None`` while ``global_tracing_state``
+    is actively tracing.
+
+    Args:
+        leaf: Candidate PyTree leaf.
+
+    Returns:
+        Eager ``CompilerTensor`` ready for ``ml_switcheroo_compiler.ops``, or ``None``.
+    """
+    if isinstance(leaf, VariableLeafProtocol):
+        return try_leaf_to_eager_compiler_tensor(leaf.value)
+    if global_tracing_state.is_tracing or is_traced_leaf(leaf):
+        return None
+    if isinstance(leaf, CompilerTensor):
+        return leaf
+    if isinstance(leaf, JaxNdarray):
+        return leaf._tensor
+    if isinstance(leaf, ZeroArray):
+        iso_res = ZERO_CHEX_ARRAY_ISO.to_target(leaf)
+        if isinstance(iso_res, Ok):
+            return iso_res.value
+    return None
+
+
+def dispatch_chex_ir_assertion(
+    op_type: str,
+    items: Sequence[PyTree],
+    attributes: Mapping[str, AttributeValue] | None = None,
+) -> str | None:
+    """Emit a ``chex`` IR assertion node during AoT tracing or evaluate a proven eager ``chex`` IR step.
+
+    When ``items`` contains traced ``ProxyTensor`` operands inside an active ``TracerSession``, emits
+    a side-effecting ``LogicalNode`` in the ``"chex"`` domain. Otherwise, when eager tensor operands
+    are present outside tracing, lowers the assertion through ``evaluate_eager_op_ir`` so eager
+    assertions mint ``ProvenGraph[AcyclicAndSchemaPhase]`` witnesses and increment
+    ``get_eager_ir_step_count()``.
+
+    Args:
+        op_type: Canonical ``chex`` operator name (``"AssertAllFinite"``, ``"AssertRank"``,
+            ``"AssertShape"``, or ``"AssertEqualShape"``).
+        items: Sequence of PyTree leaves or tensor arguments.
+        attributes: Optional JSON-safe IR attribute dictionary.
+
+    Returns:
+        Emitted IR node ID when tracing is active and ``items`` contains traced proxies, else ``None``.
+    """
+    proxies = [proxy for item in items if (proxy := extract_traced_proxy(item)) is not None]
+    if proxies:
+        return emit_chex_ir_assertion(op_type, proxies, attributes=attributes)
+    if global_tracing_state.is_tracing:
+        return None
+    eager_tensors = [ct for item in items if (ct := try_leaf_to_eager_compiler_tensor(item)) is not None]
+    if not eager_tensors:
+        return None
+    if op_type == "AssertEqualShape" and len(eager_tensors) < 2:
+        return None
+    kw_attrs: dict[str, OpValue] = dict(attributes) if attributes is not None else {}
+    step = 15 if len(eager_tensors) > 16 else 16
+    start = 0
+    while start < len(eager_tensors):
+        chunk = tuple(eager_tensors[start : start + 16])
+        evaluate_eager_op_ir(op_type, chunk, kw_attrs)
+        start += step
+    return None
+
+
+def eager_tensor_all_finite(tensor: CompilerTensor) -> bool:
+    """Evaluate elementwise finiteness of an eager ``CompilerTensor`` via ``ml_switcheroo_compiler.ops``.
+
+    Routes ``isfinite`` and ``all`` through ``evaluate_eager_op_ir`` (minting proven
+    ``ml-switcheroo-ir`` single-op graphs) and extracts only the final scalar boolean verdict.
+
+    Args:
+        tensor: Concrete eager ``CompilerTensor`` operand.
+
+    Returns:
+        ``True`` if every element in ``tensor`` is finite, ``False`` otherwise.
+    """
+    with EagerMode():
+        finite_mask = _compiler_ops.isfinite(tensor)
+        verdict = _compiler_ops.all(finite_mask)
+        return bool(verdict)
+
+
+_PROMOTE_TO_FLOAT_DTYPES: frozenset[str] = frozenset({"bool", "uint4", "uint8", "uint16", "uint32", "uint64"})
+
+
+def eager_tensors_all_close(
+    lhs: CompilerTensor,
+    rhs: CompilerTensor,
+    *,
+    rtol: float,
+    atol: float,
+    equal_nan: bool,
+) -> bool:
+    """Evaluate elementwise numerical closeness of two eager ``CompilerTensor``s via compiler ops.
+
+    Routes ``isfinite``, ``abs``, ``subtract``, ``less_equal``, and ``all`` through
+    ``ml_switcheroo_compiler.ops`` (``evaluate_eager_op_ir`` -> ``ml-switcheroo-ir``) before
+    extracting only the final scalar boolean verdict.
+
+    Args:
+        lhs: Left concrete eager ``CompilerTensor``.
+        rhs: Right concrete eager ``CompilerTensor``.
+        rtol: Relative tolerance.
+        atol: Absolute tolerance.
+        equal_nan: Whether matching ``NaN`` positions are treated as equal.
+
+    Returns:
+        ``True`` if ``lhs`` and ``rhs`` have identical shapes and all elements are close within tolerance.
+    """
+    if lhs.shape != rhs.shape:
+        return False
+    with EagerMode():
+        af = _compiler_ops.add(lhs, 0.0) if lhs.dtype.value in _PROMOTE_TO_FLOAT_DTYPES else lhs
+        bf = _compiler_ops.add(rhs, 0.0) if rhs.dtype.value in _PROMOTE_TO_FLOAT_DTYPES else rhs
+        both_fin = _compiler_ops.logical_and(_compiler_ops.isfinite(af), _compiler_ops.isfinite(bf))
+        if bool(_compiler_ops.all(both_fin)):
+            diff = _compiler_ops.abs(_compiler_ops.subtract(af, bf))
+            tol = _compiler_ops.add(atol, _compiler_ops.multiply(rtol, _compiler_ops.abs(bf)))
+            return bool(_compiler_ops.all(_compiler_ops.less_equal(diff, tol)))
+
+        safe_a = _compiler_ops.nan_to_num(af, nan=0.0, posinf=0.0, neginf=0.0)
+        safe_b = _compiler_ops.nan_to_num(bf, nan=0.0, posinf=0.0, neginf=0.0)
+        diff = _compiler_ops.abs(_compiler_ops.subtract(safe_a, safe_b))
+        tol = _compiler_ops.add(atol, _compiler_ops.multiply(rtol, _compiler_ops.abs(safe_b)))
+        fin_ok = _compiler_ops.logical_and(both_fin, _compiler_ops.less_equal(diff, tol))
+        same_inf = _compiler_ops.logical_and(
+            _compiler_ops.logical_and(_compiler_ops.isinf(af), _compiler_ops.isinf(bf)),
+            _compiler_ops.equal(af, bf),
+        )
+        elem_ok = _compiler_ops.logical_or(fin_ok, same_inf)
+        if equal_nan:
+            both_nan = _compiler_ops.logical_and(_compiler_ops.isnan(af), _compiler_ops.isnan(bf))
+            elem_ok = _compiler_ops.logical_or(elem_ok, both_nan)
+        return bool(_compiler_ops.all(elem_ok))
+
+
 def _flatten_nested_scalars(data: NestedScalarSequence | Scalar) -> list[Scalar]:
     """Recursively flatten a scalar or nested sequence of scalars into a flat list.
 
@@ -412,73 +759,82 @@ def _flatten_nested_scalars(data: NestedScalarSequence | Scalar) -> list[Scalar]
 
 
 def extract_flat_scalars(leaf: PyTree) -> list[Scalar]:
-    """Extract a flat list of scalar values from a leaf array, Variable, or scalar.
+    """Extract a flat list of scalar values from an eager leaf array, Variable, or scalar.
+
+    Never materializes or calls ``.to_backend_array()`` / ``.tolist()`` on traced ``ProxyTensor`` leaves.
 
     Args:
         leaf: Array, Variable, or scalar leaf value.
 
     Returns:
-        Flat list of numeric scalars.
+        Flat list of numeric scalars (empty for traced ``ProxyTensor`` or non-numeric leaves).
     """
     if isinstance(leaf, VariableLeafProtocol):
         return extract_flat_scalars(leaf.value)
+    if is_traced_leaf(leaf):
+        return []
     if isinstance(leaf, CompilerTensor):
-        raw_ct = leaf.to_backend_array().tolist()
-        if isinstance(raw_ct, (int, float, complex, bool)):
-            return [raw_ct]
-        assert isinstance(raw_ct, list)
+        raw_ct: NestedScalarSequence | Scalar = leaf.to_backend_array().tolist()
         return _flatten_nested_scalars(raw_ct)
     if isinstance(leaf, ToListProtocol):
         return list(leaf.to_list())
-    if isinstance(leaf, (JaxNdarray, NestedToListArrayProtocol)):
-        raw_list = leaf.tolist()
-        if isinstance(raw_list, (int, float, complex, bool)):
-            return [raw_list]
-        assert isinstance(raw_list, Sequence)
-        return _flatten_nested_scalars(raw_list)
+    if isinstance(leaf, JaxNdarray):
+        raw_jax: NestedScalarSequence | Scalar = leaf._tensor.to_backend_array().tolist()
+        return _flatten_nested_scalars(raw_jax)
+    if isinstance(leaf, NestedToListArrayProtocol):
+        return _flatten_nested_scalars(leaf.tolist())
     if isinstance(leaf, (int, float, complex, bool)):
         return [leaf]
     return []
 
 
 def has_valid_shape_tuple(val: ShapeOnlyProtocol) -> bool:
-    """Check whether a ShapeOnlyProtocol object has a valid shape tuple or TensorShape.
+    """Check whether a ShapeOnlyProtocol object has a valid concrete or symbolic shape tuple.
 
     Args:
-        val: Candidate object exposing `.shape`.
+        val: Candidate object exposing ``.shape``.
 
     Returns:
-        True if `val.shape` is a TensorShape or a tuple of non-negative integers.
+        True if ``val.shape`` is a ``TensorShape`` or a tuple of valid concrete/symbolic dimensions.
     """
     raw_shape = val.shape
     if isinstance(raw_shape, TensorShape):
         return True
-    return all(not isinstance(d, bool) and d >= 0 for d in raw_shape)
+    return all(is_valid_shape_dim(d) for d in raw_shape)
 
 
-def get_leaf_shape(x: PyTree) -> tuple[int, ...]:
-    """Extract the shape tuple of a scalar, array, TensorSpec, Variable, or nested sequence.
+def get_leaf_shape(x: PyTree) -> tuple[ShapeDim, ...]:
+    """Extract the concrete or symbolic shape tuple of a scalar, array, proxy, TensorSpec, or sequence.
 
     Args:
         x: The value whose shape should be determined.
 
     Returns:
-        A tuple of integer dimensions.
+        A tuple of concrete ``int`` or symbolic (``str``, ``SymInt``, ``SymNode``) dimensions.
 
     Raises:
         AssertionError: If a nested sequence has ragged sub-shapes.
     """
     if isinstance(x, VariableLeafProtocol):
         return get_leaf_shape(x.value)
+    if isinstance(x, ProxyTensor):
+        return tuple(normalize_shape_dim(d) for d in x.shape)
+    if isinstance(x, CompilerTensor):
+        return tuple(normalize_shape_dim(d) for d in x.shape)
+    if isinstance(x, JaxNdarray):
+        return tuple(normalize_shape_dim(d) for d in x._tensor.shape)
     if isinstance(x, MetadataArrayProtocol) and isinstance(x.metadata, ArrayMetadataDescriptorProtocol):
-        return tuple(x.metadata.shape)
+        return tuple(normalize_shape_dim(d) for d in x.metadata.shape)
     if isinstance(x, TensorSpec):
-        return x.static_shape
+        return tuple(normalize_shape_dim(d) for d in x.shape)
+    if isinstance(x, LogicalNode):
+        return tuple(normalize_shape_dim(d) for d in x.shape_metadata) if x.shape_metadata is not None else ()
     if isinstance(x, (ArrayProtocol, NestedToListArrayProtocol, ArrayMetadataDescriptorProtocol)):
-        return tuple(x.shape)
+        return tuple(normalize_shape_dim(d) for d in x.shape)
     if isinstance(x, ShapeOnlyProtocol) and has_valid_shape_tuple(x):
         raw_s = x.shape
-        return raw_s.static_shape if isinstance(raw_s, TensorShape) else tuple(int(d) for d in raw_s)
+        dims_seq: Sequence[ShapeDim] = raw_s.dims if isinstance(raw_s, TensorShape) else raw_s
+        return tuple(normalize_shape_dim(d) for d in dims_seq)
     if isinstance(x, (list, tuple)) and not isinstance(x, NamedTuplePyTreeProtocol):
         if not x:
             return (0,)
@@ -490,8 +846,29 @@ def get_leaf_shape(x: PyTree) -> tuple[int, ...]:
     return ()
 
 
+def get_concrete_leaf_shape(x: PyTree) -> tuple[int, ...]:
+    """Extract a strictly concrete integer shape tuple from ``x``.
+
+    Args:
+        x: Value with concrete integer dimensions.
+
+    Returns:
+        Tuple of non-boolean integer dimension sizes.
+
+    Raises:
+        ValueError: If ``x`` carries any unresolved symbolic dimension.
+    """
+    raw = get_leaf_shape(x)
+    concrete: list[int] = []
+    for dim in raw:
+        if not isinstance(dim, int) or isinstance(dim, bool):
+            raise ValueError(f"Expected concrete integer dimensions, got symbolic shape {raw!r}.")
+        concrete.append(dim)
+    return tuple(concrete)
+
+
 def get_leaf_size(x: PyTree) -> int:
-    """Extract the total element count of a scalar, array, Variable, or nested sequence.
+    """Extract the total element count of a concrete scalar, array, Variable, or nested sequence.
 
     Args:
         x: The value whose size should be determined.
@@ -499,7 +876,186 @@ def get_leaf_size(x: PyTree) -> int:
     Returns:
         Total number of elements.
     """
-    return math.prod(get_leaf_shape(x))
+    return math.prod(get_concrete_leaf_shape(x))
+
+
+def _runtime_chex_assert_all_finite(
+    backend_module: PyTree,
+    *args: PyTree,
+    **kwargs: AttributeValue,
+) -> PyTree:
+    """Runtime interpreter handler for ``chex::AssertAllFinite`` nodes during graph execution.
+
+    Args:
+        backend_module: Active backend module supplied by ``EagerOpRegistry``.
+        *args: Evaluated input tensor or scalar operands.
+        **kwargs: Unused node attributes.
+
+    Returns:
+        The first input operand unchanged when all operands are finite.
+
+    Raises:
+        AssertionError: If assertions are enabled and any operand contains ``NaN`` or ``Inf``.
+    """
+    _ = (backend_module, kwargs)
+    if are_asserts_enabled():
+        for operand in args:
+            ct = ensure_tensor(operand)
+            if not eager_tensor_all_finite(ct):
+                raise AssertionError("Tree contains non-finite value during chex::AssertAllFinite execution.")
+    return args[0] if args else None
+
+
+def _runtime_chex_assert_rank(
+    backend_module: PyTree,
+    *args: PyTree,
+    **kwargs: AttributeValue,
+) -> PyTree:
+    """Runtime interpreter handler for ``chex::AssertRank`` nodes during graph execution.
+
+    Args:
+        backend_module: Active backend module supplied by ``EagerOpRegistry``.
+        *args: Evaluated input tensor operand(s).
+        **kwargs: Node attributes containing optional ``expected_ranks``.
+
+    Returns:
+        The first input operand unchanged when rank matches ``expected_ranks``.
+
+    Raises:
+        AssertionError: If assertions are enabled and runtime operand rank mismatches ``expected_ranks``.
+    """
+    _ = backend_module
+    if are_asserts_enabled() and args:
+        expected = kwargs.get("expected_ranks")
+        ct = ensure_tensor(args[0])
+        actual_rank = len(ct.shape)
+        if isinstance(expected, int) and not isinstance(expected, bool) and actual_rank != expected:
+            raise AssertionError(f"Expected rank {expected}, got {actual_rank}.")
+        if isinstance(expected, (list, tuple)) and actual_rank not in expected:
+            raise AssertionError(f"Expected rank in {expected!r}, got {actual_rank}.")
+    return args[0] if args else None
+
+
+def _runtime_dim_matches_attr(
+    actual_dim: int,
+    token: AttributeValue,
+    bindings: dict[str, int],
+) -> bool:
+    """Match a concrete runtime integer dimension against a serialized ``AssertShape`` attribute token.
+
+    Args:
+        actual_dim: Concrete runtime axis dimension.
+        token: Serialized matcher token (``int``, ``"*"``, ``None``, list of candidate ints, or symbol string).
+        bindings: Mutable symbolic dimension bindings dictionary.
+
+    Returns:
+        True if ``actual_dim`` satisfies ``token``.
+    """
+    if token is None or token == "*":
+        return True
+    if isinstance(token, int) and not isinstance(token, bool):
+        return actual_dim == token
+    if isinstance(token, (list, tuple)):
+        return actual_dim in token
+    if isinstance(token, str):
+        if token in bindings:
+            return bindings[token] == actual_dim
+        bindings[token] = actual_dim
+        return True
+    return False
+
+
+def _runtime_chex_assert_shape(
+    backend_module: PyTree,
+    *args: PyTree,
+    **kwargs: AttributeValue,
+) -> PyTree:
+    """Runtime interpreter handler for ``chex::AssertShape`` nodes during graph execution.
+
+    Args:
+        backend_module: Active backend module supplied by ``EagerOpRegistry``.
+        *args: Evaluated input tensor operand(s).
+        **kwargs: Node attributes containing optional ``expected_shapes``.
+
+    Returns:
+        The first input operand unchanged when runtime shape matches ``expected_shapes``.
+
+    Raises:
+        AssertionError: If assertions are enabled and runtime operand shape mismatches ``expected_shapes``.
+    """
+    _ = backend_module
+    if are_asserts_enabled() and args:
+        expected = kwargs.get("expected_shapes")
+        if isinstance(expected, (list, tuple)):
+            ct = ensure_tensor(args[0])
+            actual = tuple(int(d) for d in ct.shape)
+            bindings: dict[str, int] = {}
+            if "..." in expected:
+                ell_idx = list(expected).index("...")
+                prefix = expected[:ell_idx]
+                suffix = expected[ell_idx + 1 :]
+                if len(actual) < len(prefix) + len(suffix):
+                    raise AssertionError(f"Shape {actual} is shorter than expected pattern {expected!r}.")
+                for a_dim, tok in zip(actual[: len(prefix)], prefix, strict=False):
+                    if not _runtime_dim_matches_attr(a_dim, tok, bindings):
+                        raise AssertionError(f"Shape {actual} prefix does not match {expected!r}.")
+                if suffix:
+                    for a_dim, tok in zip(actual[-len(suffix) :], suffix, strict=False):
+                        if not _runtime_dim_matches_attr(a_dim, tok, bindings):
+                            raise AssertionError(f"Shape {actual} suffix does not match {expected!r}.")
+            else:
+                if len(actual) != len(expected):
+                    raise AssertionError(f"Shape {actual} rank does not match expected {expected!r}.")
+                for a_dim, tok in zip(actual, expected, strict=False):
+                    if not _runtime_dim_matches_attr(a_dim, tok, bindings):
+                        raise AssertionError(f"Shape {actual} does not match expected {expected!r}.")
+    return args[0] if args else None
+
+
+def _runtime_chex_assert_equal_shape(
+    backend_module: PyTree,
+    *args: PyTree,
+    **kwargs: AttributeValue,
+) -> PyTree:
+    """Runtime interpreter handler for ``chex::AssertEqualShape`` nodes during graph execution.
+
+    Args:
+        backend_module: Active backend module supplied by ``EagerOpRegistry``.
+        *args: Evaluated input tensor operands.
+        **kwargs: Node attributes containing optional ``dims`` list of integer axes.
+
+    Returns:
+        The first input operand unchanged when all operand shapes (or ``dims``) match.
+
+    Raises:
+        AssertionError: If assertions are enabled and operand shapes differ at runtime.
+    """
+    _ = backend_module
+    if are_asserts_enabled() and len(args) >= 2:
+        shapes = [tuple(int(d) for d in ensure_tensor(a).shape) for a in args]
+        dims_attr = kwargs.get("dims")
+        if isinstance(dims_attr, (list, tuple)):
+            axes = [int(d) for d in dims_attr if isinstance(d, int) and not isinstance(d, bool)]
+            ref = [shapes[0][ax] for ax in axes]
+            for sh in shapes[1:]:
+                if any(ax >= len(sh) or ax < -len(sh) for ax in axes) or [sh[ax] for ax in axes] != ref:
+                    raise AssertionError(f"Arrays have different shapes along dims {axes}: {shapes}.")
+        else:
+            for sh in shapes[1:]:
+                if sh != shapes[0]:
+                    raise AssertionError(f"Arrays have different shapes: {shapes}.")
+    return args[0] if args else None
+
+
+def _register_chex_interpreter_ops() -> None:
+    """Register runtime execution handlers for ``chex::Assert*`` IR operators on ``global_eager_registry``."""
+    global_eager_registry.register("AssertAllFinite")(_runtime_chex_assert_all_finite)
+    global_eager_registry.register("AssertRank")(_runtime_chex_assert_rank)
+    global_eager_registry.register("AssertShape")(_runtime_chex_assert_shape)
+    global_eager_registry.register("AssertEqualShape")(_runtime_chex_assert_equal_shape)
+
+
+_register_chex_interpreter_ops()
 
 
 def normalize_dtype_str(dt: ArrayDType) -> str:
@@ -603,27 +1159,39 @@ __all__ = [
     "TDimMatcher",
     "TRACE_COUNTER",
     "TShapeMatcher",
+    "TracedProxyInfo",
     "VALID_DTYPE_NAMES",
     "are_asserts_enabled",
+    "are_symbolic_dims_contradictory",
     "check_backend_permitted",
     "check_backend_permitted_result",
     "chex_assertion",
     "clear_trace_counter",
     "disable_asserts",
+    "dispatch_chex_ir_assertion",
     "dtypes_match",
+    "eager_tensor_all_finite",
+    "eager_tensors_all_close",
+    "emit_chex_ir_assertion",
     "enable_asserts",
     "extract_flat_scalars",
+    "extract_traced_proxy",
     "format_shape_matcher",
     "format_tree_path",
     "get_chexify_err_message",
+    "get_concrete_leaf_shape",
     "get_err_regex",
     "get_leaf_shape",
     "get_leaf_size",
     "get_leaf_type",
     "get_num_devices_available",
     "has_valid_shape_tuple",
+    "is_traced_leaf",
+    "is_valid_shape_dim",
     "normalize_dtype_str",
+    "normalize_shape_dim",
     "num_devices_available",
     "raise_chex_error",
     "set_n_cpu_devices",
+    "try_leaf_to_eager_compiler_tensor",
 ]

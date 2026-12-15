@@ -8,6 +8,7 @@ from typing import Protocol, TypeAlias, TypeGuard, TypeVar
 
 import zero_jax.tree_util as jax_tree_util
 from ml_switcheroo_ir import LogicalNode, SymInt, SymNode, TensorSpec
+from typing_extensions import TypeIs
 
 from zero_chex._algebra.witnesses import pytree_leaves_all
 from zero_chex._src.asserts_internal import extract_flat_scalars as _extract_flat_scalars
@@ -25,6 +26,7 @@ from zero_chex.types import (
     MetadataArrayProtocol,
     NamedTuplePyTreeProtocol,
     NestedToListArrayProtocol,
+    ProxyTensor,
     PyTree,
     PyTreeDef,
     ShapeOnlyProtocol,
@@ -153,7 +155,8 @@ def _lookup_custom_pytree_node(
             vals_list: list[PyTree] = []
             keys_list: list[str] = []
             for entry in keyed_children:
-                assert isinstance(entry, tuple) and len(entry) == 2
+                if not isinstance(entry, tuple) or len(entry) != 2:
+                    raise TypeError("Expected (key, child) 2-tuple from flatten_with_keys.")
                 raw_k, raw_child = entry
                 keys_list.append(str(raw_k.name) if isinstance(raw_k, jax_tree_util.GetAttrKey) else str(raw_k))
                 vals_list.append(raw_child)
@@ -210,8 +213,8 @@ def _lookup_custom_pytree_node(
 
 
 def _is_custom_dataclass_cls(
-    cls: CustomNodeType,
-) -> TypeGuard[CustomDataclassType]:
+    cls: type[MappableDataclassProtocol] | type[DataclassInstanceProtocol] | type[StateMappingProtocol],
+) -> TypeIs[CustomDataclassType]:
     """Check whether a custom container class is a MappableDataclassProtocol or DataclassInstanceProtocol.
 
     Args:
@@ -229,7 +232,7 @@ def _is_custom_dataclass_cls(
 
 def _is_namedtuple_cls(
     cls: CustomNodeType,
-) -> TypeGuard[type[NamedTuplePyTreeProtocol]]:
+) -> TypeIs[type[NamedTuplePyTreeProtocol]]:
     """Check whether a custom container class is a NamedTuplePyTreeProtocol subclass.
 
     Args:
@@ -239,20 +242,6 @@ def _is_namedtuple_cls(
         True if cls is a tuple/NamedTuplePyTreeProtocol type.
     """
     return issubclass(cls, tuple)
-
-
-def _is_state_mapping_cls(
-    cls: CustomNodeType,
-) -> TypeGuard[type[StateMappingProtocol]]:
-    """Check whether a custom container class is a StateMappingProtocol subclass.
-
-    Args:
-        cls: Custom container class type.
-
-    Returns:
-        True if cls is a StateMappingProtocol type.
-    """
-    return issubclass(cls, StateMappingProtocol)
 
 
 def _is_leaf_value(node: PyTree) -> TypeGuard[LeafValue]:
@@ -272,6 +261,7 @@ def _is_leaf_value(node: PyTree) -> TypeGuard[LeafValue]:
         node,
         (
             ArrayProtocol,
+            ProxyTensor,
             NestedToListArrayProtocol,
             ArrayMetadataDescriptorProtocol,
             VariableLeafProtocol,
@@ -341,19 +331,15 @@ def tree_flatten_with_path(
         Returns:
             PyTreeDef describing the visited subtree.
         """
-        if isinstance(node, (MappableDataclassProtocol, DataclassInstanceProtocol)) and (
-            isinstance(node, MappableDataclassProtocol) or _is_registered_custom_node_cls(type(node))
-        ):
-            node_cls = type(node)
-            custom_entry = _lookup_custom_pytree_node(node_cls)
-            if custom_entry is not None:
-                flatten_fn, _ = custom_entry
-                children_vals, field_names, aux_val = flatten_fn(node)
-            else:
-                assert isinstance(node, MappableDataclassProtocol)
-                field_names = node.chex_mappable_fields()
-                children_vals = node.chex_field_values()
-                aux_val = None
+        custom_entry = (
+            _lookup_custom_pytree_node(type(node))
+            if isinstance(node, (MappableDataclassProtocol, DataclassInstanceProtocol))
+            and _is_registered_custom_node_cls(type(node))
+            else None
+        )
+        if custom_entry is not None and isinstance(node, (MappableDataclassProtocol, DataclassInstanceProtocol)):
+            flatten_fn, _ = custom_entry
+            children_vals, field_names, aux_val = flatten_fn(node)
             child_defs = tuple(
                 _visit(child_val, path + (field_name,))
                 for field_name, child_val in zip(field_names, children_vals, strict=False)
@@ -362,8 +348,22 @@ def tree_flatten_with_path(
                 node_type="custom",
                 keys=field_names,
                 children=child_defs,
-                custom_cls=node_cls,
+                custom_cls=type(node),
                 aux_data=aux_val,
+            )
+        if isinstance(node, MappableDataclassProtocol):
+            field_names = node.chex_mappable_fields()
+            children_vals = node.chex_field_values()
+            child_defs = tuple(
+                _visit(child_val, path + (field_name,))
+                for field_name, child_val in zip(field_names, children_vals, strict=False)
+            )
+            return PyTreeDef(
+                node_type="custom",
+                keys=field_names,
+                children=child_defs,
+                custom_cls=type(node),
+                aux_data=None,
             )
 
         if not _is_leaf_value(node):
@@ -512,7 +512,6 @@ def tree_unflatten(treedef: PyTreeDef, leaves: Iterable[LeafValue]) -> PyTree:
                     return unflatten_fn(str_keys, current_def.aux_data, built_children)
                 kwargs = {str(k): child_val for k, child_val in zip(current_def.keys, built_children, strict=False)}
                 return custom_cls(**kwargs)
-            assert _is_state_mapping_cls(custom_cls)
             return custom_cls(
                 {str(k): child_val for k, child_val in zip(current_def.keys, built_children, strict=False)}
             )

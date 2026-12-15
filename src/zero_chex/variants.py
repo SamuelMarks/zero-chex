@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import functools
 import unittest
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from enum import Enum
 from typing import Generic, ParamSpec, Protocol, TypeAlias, TypeGuard, TypeVar, overload, runtime_checkable
 
@@ -35,6 +35,58 @@ R = TypeVar("R")
 R_co = TypeVar("R_co", covariant=True)
 TInstance = TypeVar("TInstance")
 VariantKwargValue: TypeAlias = bool | int | str | Sequence[int] | Sequence[str] | Device | None
+
+
+@runtime_checkable
+class _DevicePlacedTargetProtocol(Protocol[R_co]):
+    """Protocol for invoking a variant target callable with device-placed PyTree arguments."""
+
+    def __call__(self, *args: PyTree, **kwargs: PyTree) -> R_co:
+        """Invoke the target callable on device-placed positional and keyword PyTrees.
+
+        Args:
+            *args: Device-placed positional PyTree arguments.
+            **kwargs: Device-placed keyword PyTree arguments.
+
+        Returns:
+            Result produced by the target callable.
+        """
+        ...
+
+
+def _is_device_placed_target(fn: Callable[P, R]) -> TypeGuard[_DevicePlacedTargetProtocol[R]]:
+    """Narrow a generic callable to ``_DevicePlacedTargetProtocol[R]`` for device-placed dispatch.
+
+    Args:
+        fn: Target callable wrapped by ``variants``.
+
+    Returns:
+        True if ``fn`` is callable.
+    """
+    return isinstance(fn, _DevicePlacedTargetProtocol)
+
+
+def _invoke_placed_target(
+    fn: Callable[P, R],
+    placed_args: Sequence[PyTree],
+    placed_kwargs: Mapping[str, PyTree],
+) -> R:
+    """Invoke ``fn`` with device-placed PyTree arguments.
+
+    Args:
+        fn: Target callable to invoke.
+        placed_args: Device-placed positional PyTree arguments.
+        placed_kwargs: Device-placed keyword PyTree arguments.
+
+    Returns:
+        Return value of ``fn(*placed_args, **placed_kwargs)``.
+
+    Raises:
+        TypeError: If ``fn`` is not callable.
+    """
+    if not _is_device_placed_target(fn):
+        raise TypeError(f"Expected callable variant target, got {type(fn).__name__}.")
+    return fn(*placed_args, **placed_kwargs)
 
 
 @runtime_checkable
@@ -74,12 +126,8 @@ def _place_leaf_on_device(leaf: LeafValue, target_dev: Device) -> LeafValue:
         Device-placed leaf value.
     """
     if isinstance(leaf, VariableLeafProtocol):
-        inner_val = leaf.value
-        assert isinstance(
-            inner_val,
-            (ZeroArray, JaxNdarray, CompilerTensor, VariableLeafProtocol, int, float, complex, bool, str, type(None)),
-        )
-        return leaf.replace(_place_leaf_on_device(inner_val, target_dev))
+        placed_inner = tree_map(lambda *xs: _place_leaf_on_device(xs[0], target_dev), leaf.value)
+        return leaf.replace(placed_inner)
     if isinstance(leaf, ZeroArray):
         return ZeroArray(
             leaf.to_list(),
@@ -238,10 +286,9 @@ class VariantDecorator:
 
                 pytree_args = [a for a in args if _is_pytree_result(a)]
                 pytree_kwargs = {k: v for k, v in kwargs.items() if _is_pytree_result(v)}
-                placed_args = tree_map(_place_fn, pytree_args)
-                placed_kwargs = tree_map(_place_fn, pytree_kwargs)
-                assert isinstance(placed_args, list) and isinstance(placed_kwargs, dict)
-                return functools.partial(target_fn, *placed_args, **placed_kwargs)()
+                placed_args: list[PyTree] = [tree_map(_place_fn, a) for a in pytree_args]
+                placed_kwargs: dict[str, PyTree] = {k: tree_map(_place_fn, v) for k, v in pytree_kwargs.items()}
+                return _invoke_placed_target(target_fn, placed_args, placed_kwargs)
             return target_fn(*args, **kwargs)
 
         functools.update_wrapper(_wrapped, target_fn, assigned=("__doc__",))

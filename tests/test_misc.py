@@ -710,6 +710,42 @@ def test_taylor_jet_and_assert_numerical_grads() -> None:
     with pytest.raises(AssertionError, match="Gradient mismatch"):
         assert_numerical_grads(broken_custom_vjp, [jnp.array(3.0)], order=1, atol=1e-2)
 
+    @zero_jax.custom_vjp
+    def malformed_custom_vjp(*args: JaxPyTree, **kwargs: JaxPyTree) -> JaxPyTree:
+        """Primal function with a malformed 1-tuple custom VJP forward rule.
+
+        Args:
+            *args: Positional scalar JaxNdarray.
+            **kwargs: Unused keyword arguments.
+
+        Returns:
+            Input scalar.
+        """
+        _ = kwargs
+        return args[0]
+
+    def _malformed_fwd(*args: JaxPyTree, **kwargs: JaxPyTree) -> tuple[JaxPyTree]:
+        """Return a 1-tuple instead of (primal_out, residuals).
+
+        Args:
+            *args: Positional scalar JaxNdarray.
+            **kwargs: Unused keyword arguments.
+
+        Returns:
+            Malformed single-element tuple.
+        """
+        _ = kwargs
+        return (args[0],)
+
+    malformed_custom_vjp.defvjp(_malformed_fwd, _broken_bwd)
+    with pytest.raises(TypeError, match="CustomVJP fwd rule"):
+        assert_numerical_grads(malformed_custom_vjp, [jnp.array(3.0)], order=1, atol=1e-2)
+
+    from zero_chex.mocks import _unwrap_traced_root_sum
+
+    unwrapped_zero = _unwrap_traced_root_sum(ZeroArray(3.0))
+    assert isinstance(unwrapped_zero, jnp.ndarray) and unwrapped_zero.shape == ()
+
     def pytree_fn(tree_arg: PyTree) -> PyTree:
         """Compute squared leaves for a dict PyTree argument using algebraic ops.
 
@@ -1674,6 +1710,14 @@ def test_scripts_verification_suite(tmp_path: pathlib.Path) -> None:
     zero_jax_wheel_url = (
         "https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.1/zero_jax-0.12.1-py3-none-any.whl"
     )
+    ir_wheel_url = (
+        "https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.10/"
+        "ml_switcheroo_ir-0.0.10-py3-none-any.whl"
+    )
+    compiler_wheel_url = (
+        "https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.5/"
+        "ml_switcheroo_compiler-0.0.5-py3-none-any.whl"
+    )
     assert "./setup_dev_env.sh --exec" in pre_commit_cfg
     assert "--verify-runtime-closure" in pre_commit_cfg
     assert "--verify-runtime-closure" in ci_cfg
@@ -1683,11 +1727,19 @@ def test_scripts_verification_suite(tmp_path: pathlib.Path) -> None:
     assert "softprops/action-gh-release@v3" in ci_cfg
     assert "zero-chex/dist/*-py3-none-any.whl" in ci_cfg
     assert zero_jax_wheel_url in ci_cfg
+    assert ir_wheel_url in ci_cfg
+    assert compiler_wheel_url in ci_cfg
     assert "Checkout zero-jax" not in ci_cfg
     assert zero_jax_wheel_url in setup_dev_cfg
+    assert ir_wheel_url in setup_dev_cfg
+    assert compiler_wheel_url in setup_dev_cfg
     assert f"zero-jax @ {zero_jax_wheel_url}" in reqs_runtime
     assert f"zero-jax @ {zero_jax_wheel_url}" in reqs_dev
     assert f"zero-jax @ {zero_jax_wheel_url}" in reqs_test
+    assert f"ml-switcheroo-ir @ {ir_wheel_url}" in reqs_runtime
+    assert f"ml-switcheroo-ir @ {ir_wheel_url}" in reqs_test
+    assert f"ml-switcheroo-compiler @ {compiler_wheel_url}" in reqs_runtime
+    assert f"ml-switcheroo-compiler @ {compiler_wheel_url}" in reqs_test
     for manifest_text in (reqs_runtime, reqs_dev, reqs_test):
         assert "git+https://github.com/SamuelMarks/zero-" not in manifest_text
         for unused_zero_pkg in (

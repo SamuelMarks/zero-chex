@@ -1707,12 +1707,12 @@ def test_scripts_verification_suite(tmp_path: pathlib.Path) -> None:
         "https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.1/zero_jax-0.12.1-py3-none-any.whl"
     )
     ir_wheel_url = (
-        "https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.10/"
-        "ml_switcheroo_ir-0.0.10-py3-none-any.whl"
+        "https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.11/"
+        "ml_switcheroo_ir-0.0.11-py3-none-any.whl"
     )
     compiler_wheel_url = (
-        "https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.5/"
-        "ml_switcheroo_compiler-0.0.5-py3-none-any.whl"
+        "https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.6/"
+        "ml_switcheroo_compiler-0.0.6-py3-none-any.whl"
     )
     assert "./setup_dev_env.sh --exec" in pre_commit_cfg
     assert "--verify-runtime-closure" in pre_commit_cfg

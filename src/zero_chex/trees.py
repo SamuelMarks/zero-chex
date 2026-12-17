@@ -22,6 +22,8 @@ from zero_chex._src.asserts_internal import (
     eager_tensors_all_close,
     emit_chex_ir_assertion,
     extract_traced_proxy,
+    inspect_traced_proxy_non_finite_literal,
+    should_emit_traced_chex_ir,
     try_leaf_to_eager_compiler_tensor,
 )
 from zero_chex._src.asserts_internal import (
@@ -363,7 +365,17 @@ def check_trees_all_finite_validation(
         for path, leaf in path_leaves:
             proxy = extract_traced_proxy(leaf)
             if proxy is not None:
-                emit_chex_ir_assertion("AssertAllFinite", [proxy])
+                if should_emit_traced_chex_ir():
+                    emit_chex_ir_assertion("AssertAllFinite", [proxy])
+                else:
+                    non_fin = inspect_traced_proxy_non_finite_literal(proxy)
+                    if non_fin is not None:
+                        faults.append(
+                            PyTreeLeafDomainFault(
+                                path=_format_path(path),
+                                detail=f"Tree contains non-finite value {non_fin} at {_format_path(path)}.",
+                            )
+                        )
                 continue
             eager_ct = try_leaf_to_eager_compiler_tensor(leaf)
             if eager_ct is not None:

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import math
 import re
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Generic, NoReturn, ParamSpec, TypeVar
 
@@ -112,6 +113,7 @@ class AssertionRuntimeState:
         """Initialize the default assertion runtime state."""
         self.enabled: bool = True
         self.in_chexify_context: int = 0
+        self.emit_traced_ir_assertions: bool = False
         self.lock: threading.Lock = threading.Lock()
         self.trace_counts: dict[str, int] = {}
         self.trace_seen_signatures: dict[str, set[str]] = {}
@@ -185,6 +187,38 @@ def clear_trace_counter() -> None:
         RUNTIME_STATE.fake_pmap_jit_result = False
         RUNTIME_STATE.fake_pmap_ignore_groups = False
         RUNTIME_STATE.fake_pmap_parallel_axis = False
+        RUNTIME_STATE.emit_traced_ir_assertions = False
+
+
+def should_emit_traced_chex_ir() -> bool:
+    """Return ``True`` when AoT tracing should emit ``domain='chex'`` diagnostic IR nodes.
+
+    By default, AoT tracing evaluates structural rank/shape/dtype assertions purely at trace
+    time without polluting ``LogicalGraph.nodes``; ``domain='chex'`` nodes are emitted only
+    inside ``chexify(...)`` (``in_chexify_context > 0``) or ``traced_ir_assertions_scope(True)``.
+
+    Returns:
+        ``True`` if ``domain='chex'`` IR assertion nodes should be emitted during AoT tracing.
+    """
+    return RUNTIME_STATE.in_chexify_context > 0 or RUNTIME_STATE.emit_traced_ir_assertions
+
+
+@contextlib.contextmanager
+def traced_ir_assertions_scope(enabled: bool = True) -> Iterator[None]:
+    """Context manager toggling explicit ``domain='chex'`` IR assertion node emission during AoT tracing.
+
+    Args:
+        enabled: Whether ``domain='chex'`` nodes should be emitted within this scope.
+
+    Yields:
+        None while ``RUNTIME_STATE.emit_traced_ir_assertions`` is set to ``enabled``.
+    """
+    prev = RUNTIME_STATE.emit_traced_ir_assertions
+    RUNTIME_STATE.emit_traced_ir_assertions = enabled
+    try:
+        yield
+    finally:
+        RUNTIME_STATE.emit_traced_ir_assertions = prev
 
 
 def set_n_cpu_devices(n: int | None = None) -> None:
@@ -542,6 +576,32 @@ def is_traced_leaf(val: PyTree) -> bool:
     return extract_traced_proxy(val) is not None
 
 
+def inspect_traced_proxy_non_finite_literal(proxy: TracedProxyInfo) -> str | None:
+    """Inspect ``active_graph.nodes`` for any attached literal ``NaN`` or ``Inf`` constant on ``proxy``.
+
+    Allows ``assert_tree_all_finite`` outside ``chexify`` to reject traced ``Constant`` or
+    ``ConstantOfShape`` nodes carrying literal ``NaN``/``Inf`` attributes at trace time without
+    emitting ungrounded ``domain='chex'`` nodes into production forward graphs.
+
+    Args:
+        proxy: Extracted ``TracedProxyInfo`` referencing an SSA node or input ID.
+
+    Returns:
+        Formatted ``repr(...)`` of the offending non-finite scalar if found, else ``None``.
+    """
+    active_graph = global_tracing_state.active_graph
+    if active_graph is None or proxy.proxy_id not in active_graph.nodes:
+        return None
+    raw_val = active_graph.nodes[proxy.proxy_id].attributes.get("value")
+    if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+        return None if math.isfinite(float(raw_val)) else repr(raw_val)
+    if isinstance(raw_val, (list, tuple)):
+        for elem in raw_val:
+            if isinstance(elem, (int, float)) and not isinstance(elem, bool) and not math.isfinite(float(elem)):
+                return repr(elem)
+    return None
+
+
 def emit_chex_ir_assertion(
     op_type: str,
     proxies: Sequence[TracedProxyInfo],
@@ -549,9 +609,9 @@ def emit_chex_ir_assertion(
 ) -> str | None:
     """Emit a side-effecting ``LogicalNode`` in the ``"chex"`` domain into the active ``LogicalGraph``.
 
-    Ensures every upstream ``proxy_id`` is declared in ``active_graph.inputs`` (and ``input_specs``)
-    when not already produced by an earlier node, and respects the Wave-1 ``chex_ops.json`` maximum
-    arity of 16 inputs per node.
+    Never mutates ``active_graph.inputs`` or ``active_graph.input_specs`` (skipping ungrounded
+    pre-session proxies not declared in ``active_graph.inputs`` or ``active_graph.nodes``), and
+    respects the Wave-1 ``chex_ops.json`` maximum arity of 16 inputs per node.
 
     Args:
         op_type: Canonical ``chex`` operator name (``"AssertAllFinite"``, ``"AssertRank"``,
@@ -560,26 +620,21 @@ def emit_chex_ir_assertion(
         attributes: Optional JSON-safe IR attribute dictionary.
 
     Returns:
-        The last emitted node identifier when tracing is active, or ``None`` otherwise.
+        The last emitted node identifier when tracing is active and grounded proxies exist, else ``None``.
     """
     if not global_tracing_state.is_tracing or global_tracing_state.active_graph is None or not proxies:
         return None
     active_graph = global_tracing_state.active_graph
-    for proxy in proxies:
-        if proxy.proxy_id not in active_graph.nodes and proxy.proxy_id not in active_graph.inputs:
-            active_graph.inputs.append(proxy.proxy_id)
-            try:
-                ir_dt = DType.from_str(proxy.dtype)
-            except ValueError:
-                ir_dt = DType.float32
-            active_graph.input_specs[proxy.proxy_id] = TensorSpec(shape=proxy.shape, dtype=ir_dt)
+    grounded = [p for p in proxies if p.proxy_id in active_graph.nodes or p.proxy_id in active_graph.inputs]
+    if not grounded:
+        return None
 
     attr_dict: dict[str, AttributeValue] = dict(attributes) if attributes is not None else {}
     last_node_id: str | None = None
-    step = 15 if len(proxies) > 16 else 16
+    step = 15 if len(grounded) > 16 else 16
     start = 0
-    while start < len(proxies):
-        chunk = proxies[start : start + 16]
+    while start < len(grounded):
+        chunk = grounded[start : start + 16]
         seq_idx = len(active_graph.nodes)
         node_id = f"chex_{op_type.lower()}_{seq_idx}"
         while node_id in active_graph.nodes:
@@ -651,7 +706,9 @@ def dispatch_chex_ir_assertion(
     """
     proxies = [proxy for item in items if (proxy := extract_traced_proxy(item)) is not None]
     if proxies:
-        return emit_chex_ir_assertion(op_type, proxies, attributes=attributes)
+        if should_emit_traced_chex_ir():
+            return emit_chex_ir_assertion(op_type, proxies, attributes=attributes)
+        return None
     if global_tracing_state.is_tracing:
         return None
     eager_tensors = [ct for item in items if (ct := try_leaf_to_eager_compiler_tensor(item)) is not None]
@@ -1186,6 +1243,7 @@ __all__ = [
     "get_leaf_type",
     "get_num_devices_available",
     "has_valid_shape_tuple",
+    "inspect_traced_proxy_non_finite_literal",
     "is_traced_leaf",
     "is_valid_shape_dim",
     "normalize_dtype_str",
@@ -1193,5 +1251,7 @@ __all__ = [
     "num_devices_available",
     "raise_chex_error",
     "set_n_cpu_devices",
+    "should_emit_traced_chex_ir",
+    "traced_ir_assertions_scope",
     "try_leaf_to_eager_compiler_tensor",
 ]

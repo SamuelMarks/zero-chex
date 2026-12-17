@@ -52,8 +52,8 @@ _bootstrap_cache_venv() {
         "griffe @ git+https://github.com/SamuelMarks/griffe.git@rest"
     fi
     "$uv_bin" pip install --python "$cache_venv/bin/python" --quiet \
-      "ml-switcheroo-ir @ https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.10/ml_switcheroo_ir-0.0.10-py3-none-any.whl" \
-      "ml-switcheroo-compiler @ https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.5/ml_switcheroo_compiler-0.0.5-py3-none-any.whl" \
+      "ml-switcheroo-ir @ https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.11/ml_switcheroo_ir-0.0.11-py3-none-any.whl" \
+      "ml-switcheroo-compiler @ https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.6/ml_switcheroo_compiler-0.0.6-py3-none-any.whl" \
       "zero-jax @ https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.1/zero_jax-0.12.1-py3-none-any.whl"
     "$uv_bin" pip install --python "$cache_venv/bin/python" --quiet --no-deps \
       "ml-ecosystem-snapshots @ https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.9/ml_ecosystem_snapshots-0.0.9-py3-none-any.whl"
@@ -81,8 +81,8 @@ _bootstrap_cache_venv() {
       "griffecli @ git+https://github.com/SamuelMarks/griffe.git@rest#subdirectory=packages/griffecli" \
       "griffe @ git+https://github.com/SamuelMarks/griffe.git@rest"
     "$cache_venv/bin/pip" install --quiet \
-      "ml-switcheroo-ir @ https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.10/ml_switcheroo_ir-0.0.10-py3-none-any.whl" \
-      "ml-switcheroo-compiler @ https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.5/ml_switcheroo_compiler-0.0.5-py3-none-any.whl" \
+      "ml-switcheroo-ir @ https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.11/ml_switcheroo_ir-0.0.11-py3-none-any.whl" \
+      "ml-switcheroo-compiler @ https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.6/ml_switcheroo_compiler-0.0.6-py3-none-any.whl" \
       "zero-jax @ https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.1/zero_jax-0.12.1-py3-none-any.whl"
     "$cache_venv/bin/pip" install --quiet --no-deps \
       "ml-ecosystem-snapshots @ https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.9/ml_ecosystem_snapshots-0.0.9-py3-none-any.whl"
@@ -132,8 +132,8 @@ else
     "griffe @ git+https://github.com/SamuelMarks/griffe.git@rest" || true
 fi
 pip install --no-deps "ml-ecosystem-snapshots @ https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.9/ml_ecosystem_snapshots-0.0.9-py3-none-any.whl" || pip install --no-deps -e ../ml-ecosystem-snapshots
-pip install "ml-switcheroo-ir @ https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.10/ml_switcheroo_ir-0.0.10-py3-none-any.whl" || pip install --no-deps -e ../ml-switcheroo-ir
-pip install "ml-switcheroo-compiler @ https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.5/ml_switcheroo_compiler-0.0.5-py3-none-any.whl" || pip install --no-deps -e ../ml-switcheroo-compiler
+pip install "ml-switcheroo-ir @ https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.11/ml_switcheroo_ir-0.0.11-py3-none-any.whl" || pip install --no-deps -e ../ml-switcheroo-ir
+pip install "ml-switcheroo-compiler @ https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.6/ml_switcheroo_compiler-0.0.6-py3-none-any.whl" || pip install --no-deps -e ../ml-switcheroo-compiler
 pip install "zero-jax @ https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.1/zero_jax-0.12.1-py3-none-any.whl" || pip install --no-deps -e ../zero-jax
 pip install --no-deps -e .
 echo "Done!"

@@ -562,6 +562,7 @@ def test_eager_ir_and_aot_symbolic_shape_rank_assertions() -> None:
         get_concrete_leaf_shape,
         is_valid_shape_dim,
         normalize_shape_dim,
+        traced_ir_assertions_scope,
         try_leaf_to_eager_compiler_tensor,
     )
     from zero_chex.assertions import _shapes_compatible
@@ -653,7 +654,7 @@ def test_eager_ir_and_aot_symbolic_shape_rank_assertions() -> None:
     assert try_leaf_to_eager_compiler_tensor(inert_proxy) is None
 
     # 3. AoT TracerSession: symbolic matching, static trace-time rejection, >16 chunking, DCE survival, ProvenGraph
-    with TracerSession(name="ChexTensorAoT") as session:
+    with traced_ir_assertions_scope(True), TracerSession(name="ChexTensorAoT") as session:
         assert emit_chex_ir_assertion("AssertRank", []) is None
         assert dispatch_chex_ir_assertion("AssertRank", [42]) is None
         assert try_leaf_to_eager_compiler_tensor(ez) is None

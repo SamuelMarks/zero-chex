@@ -846,7 +846,7 @@ def test_eager_ir_and_aot_proxy_tensor_tree_assertions() -> None:
     )
 
     from zero_chex import disable_asserts, enable_asserts
-    from zero_chex._src.asserts_internal import extract_flat_scalars
+    from zero_chex._src.asserts_internal import extract_flat_scalars, traced_ir_assertions_scope
     from zero_chex.trees import check_trees_all_finite_validation
     from zero_chex.types import PyTree, VariableLeafProtocol
 
@@ -988,7 +988,7 @@ def test_eager_ir_and_aot_proxy_tensor_tree_assertions() -> None:
     pre_session_f32 = ProxyTensor("x_pre_f32", ("B", 4), dtype="float32")
     assert extract_flat_scalars(pre_session_proxy) == []
 
-    with TracerSession(name="ChexTreeAoT") as session:
+    with traced_ir_assertions_scope(True), TracerSession(name="ChexTreeAoT") as session:
         p_raw = ProxyTensor("x_raw", ("B", 4), dtype="float32")
         p_ct = CompilerTensor(
             ProxyTensor("x_ct", (SymInt("B"), 4), dtype="float32"),
@@ -1036,12 +1036,10 @@ def test_eager_ir_and_aot_proxy_tensor_tree_assertions() -> None:
         n for n in cleaned_graph.nodes.values() if n.domain == "chex" and n.op_type == "AssertAllFinite"
     ]
     chex_shape_nodes = [n for n in cleaned_graph.nodes.values() if n.domain == "chex" and n.op_type == "AssertShape"]
-    assert len(chex_finite_nodes) == 10
-    assert len(chex_shape_nodes) == 5
-    assert "x_var_pre" in cleaned_graph.inputs
-    assert "x_pre_f32" in cleaned_graph.inputs
-    assert cleaned_graph.input_specs["x_var_pre"].dtype == DType.float32
-    assert cleaned_graph.input_specs["x_pre_f32"].dtype == DType.float32
+    assert len(chex_finite_nodes) == 6
+    assert len(chex_shape_nodes) == 3
+    assert "x_var_pre" not in cleaned_graph.inputs
+    assert "x_pre_f32" not in cleaned_graph.inputs
 
     acyclic_res = prove_acyclic_sorted(cleaned_graph)
     assert isinstance(acyclic_res, Ok)

@@ -96,9 +96,7 @@ def _resolve_zero_array_compiler_dtype(arr: ZeroArray) -> Result[CompilerDomainE
         ``Ok(CompilerDType)`` if supported, else ``Err(InvariantViolationFault)``.
     """
     raw_dt = arr.dtype
-    if isinstance(raw_dt, CompilerDType):
-        cand_name = raw_dt.value
-    elif isinstance(raw_dt, DType):
+    if isinstance(raw_dt, DType):
         cand_name = raw_dt.value
     elif isinstance(raw_dt, DTypeLikeProtocol):
         cand_name = raw_dt.name

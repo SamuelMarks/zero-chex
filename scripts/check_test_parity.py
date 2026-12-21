@@ -1,9 +1,8 @@
-"""Verify that all zero_chex public symbols and v0.0.9 snapshot APIs are imported and exercised in tests/."""
+"""Verify that all zero_chex public symbols and v0.0.11 snapshot APIs are imported and exercised in tests/."""
 
 from __future__ import annotations
 
 import ast
-import json
 import os
 import sys
 
@@ -13,7 +12,10 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "s
 from ml_ecosystem_snapshots.frameworks.chex import CANONICAL_CHEX_OPS
 
 import zero_chex
-from scripts.check_api_parity import extract_proven_chex_snapshot_names
+from scripts.check_api_parity import (
+    DEFAULT_CACHED_CHEX_SNAPSHOT,
+    extract_proven_chex_snapshot_names,
+)
 
 
 def get_tested_zero_chex_symbols(tree: ast.Module) -> set[str]:
@@ -59,26 +61,23 @@ def get_tested_zero_chex_symbols(tree: ast.Module) -> set[str]:
 
 
 def check_test_parity(
-    snapshot_path: str = "chex_api_snapshot.json",
+    snapshot_path: str = DEFAULT_CACHED_CHEX_SNAPSHOT,
     tests_dir: str = "tests",
 ) -> tuple[int, set[str]]:
     """Check that every public symbol in zero_chex is imported from zero_chex and tested in tests/.
 
     Args:
-        snapshot_path: Path to chex_api_snapshot.json.
+        snapshot_path: Path to ``chex_v0.1.92.json`` resolved via ``ml_ecosystem_snapshots``.
         tests_dir: Directory containing test files.
 
     Returns:
         Tuple of (total_symbols_count, missing_symbols_set).
     """
-    with open(snapshot_path, encoding="utf-8") as file_handle:
-        api: dict[str, dict[str, str]] = json.load(file_handle)
-
-    snapshot_names = extract_proven_chex_snapshot_names()
+    snapshot_names = extract_proven_chex_snapshot_names(snapshot_path)
     canonical_names = {spec.name for spec in CANONICAL_CHEX_OPS}
     exported_names = set(zero_chex.__all__)
 
-    all_symbols = set(api.keys()) | snapshot_names | canonical_names | exported_names
+    all_symbols = snapshot_names | canonical_names | exported_names
     covered: set[str] = set()
 
     for root, _, files in os.walk(tests_dir):

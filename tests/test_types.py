@@ -3,7 +3,19 @@
 from __future__ import annotations
 
 import pytest
-from ml_switcheroo_ir import DType, TensorShape, TensorSpec
+from ml_switcheroo_compiler.core.device import Device as CompilerDevice
+from ml_switcheroo_types import (
+    TREE_DEF_EQ,
+    DeviceType,
+    DType,
+    Ok,
+    PyTreeNodeTypeclass,
+    TensorShape,
+    TensorSpec,
+    TreeDef,
+    parse_device_spec,
+)
+from ml_switcheroo_types.device import Device as Tier0Device
 
 from zero_chex import (
     Array,
@@ -95,6 +107,45 @@ def test_device_and_sharding_classes() -> None:
     sharding_custom = PmapSharding(devices=[d_cpu, d_gpu], is_fully_replicated=True)
     assert sharding_custom.device_set == frozenset({d_cpu, d_gpu})
     assert sharding_custom.is_fully_replicated
+
+    # Verify Tier-0 DeviceType / Tier0Device / parse_device_spec / _coerce_device_item / _devices_match
+    t0_cuda = Tier0Device(device_type=DeviceType.CUDA, index=1)
+    d_from_cuda = Device.from_tier0_device(t0_cuda)
+    assert d_from_cuda == Device("gpu", 1)
+    d_unknown = Device("custom_sim", 0)
+    assert d_unknown.to_tier0_device() is None
+    assert d_unknown == Device("custom_sim", 0)
+    assert d_unknown != d_cpu
+
+    class _CustomDevProto:
+        """Minimal DeviceProtocol implementation for non-Device branch testing."""
+
+        @property
+        def platform(self) -> str:
+            """Return platform string."""
+            return "custom_sim"
+
+        @property
+        def id(self) -> int:
+            """Return device ordinal."""
+            return 0
+
+    proto_dev = _CustomDevProto()
+    assert d_unknown == proto_dev
+    assert (d_cpu == _CustomDevProto()) is False
+
+    from zero_chex.devices import _coerce_device_item, _devices_match
+
+    assert _coerce_device_item(t0_cuda) == Device("gpu", 1)
+    assert _coerce_device_item(CompilerDevice("gpu", 2)) == Device("gpu", 2)
+    assert _coerce_device_item(CompilerDevice("unknown_backend", 0)) == Device("unknown_backend", 0)
+    assert _coerce_device_item("/device:TPU:3") == Device("tpu", 3)
+    assert _coerce_device_item("Device(type='gpu', index=1 )") == Device("gpu", 1)
+    assert _coerce_device_item("webgpu:0") == Device("cpu", 0)
+    assert _devices_match(Device("gpu", 1), Device("gpu", 1)) is True
+    assert _devices_match(d_unknown, proto_dev) is True
+    parsed_spec = parse_device_spec("tpu:2")
+    assert isinstance(parsed_spec, Ok) and parsed_spec.value.index == 2
 
 
 def test_zero_array_methods_and_properties() -> None:
@@ -227,3 +278,47 @@ def test_pytreedef_methods() -> None:
     assert src_def.num_leaves == 1
     src_arr: pytypes.ArrayNumpy = ZeroArray([1.0, 2.0])
     assert src_arr.shape == (2,)
+
+    # Verify Tier-0 TreeDef, TREE_DEF_EQ, and PyTreeNodeTypeclass witness integration
+    list_def = PyTreeDef(node_type="list", keys=(0,), children=(leaf,))
+    tuple_key_def = PyTreeDef(node_type="custom", keys=(("nested", 0),), children=(leaf,))
+    assert isinstance(node.to_tree_def(), TreeDef)
+    assert isinstance(list_def.to_tree_def(), TreeDef)
+    assert isinstance(tuple_key_def.to_tree_def(), TreeDef)
+    assert node.matches_tree_def(node_same) is True
+    assert TREE_DEF_EQ.eq(node.to_tree_def(), leaf.to_tree_def()) is False
+
+    import dataclasses as std_dc
+
+    from zero_chex._src.tree_util import get_registered_pytree_witness, register_custom_pytree_node
+    from zero_chex.dataclasses import dataclass as chex_dataclass
+
+    @chex_dataclass
+    class _WitnessPoint:
+        """Sample Chex dataclass verifying Tier-0 PyTreeNodeTypeclass witness registration."""
+
+        x: int
+        y: int
+
+    pt = _WitnessPoint(x=3, y=4)
+    witness = get_registered_pytree_witness(_WitnessPoint)
+    assert isinstance(witness, PyTreeNodeTypeclass)
+    flat_children, flat_aux = witness.flatten_fn(pt)
+    rebuilt_pt = witness.unflatten_fn(flat_aux, flat_children)
+    assert rebuilt_pt == pt
+
+    @std_dc.dataclass
+    class _BadUnflattenBox:
+        """Dataclass testing defensive TypeError branch when unflatten returns a non-dataclass."""
+
+        v: int
+
+    register_custom_pytree_node(
+        _BadUnflattenBox,
+        lambda b: ((b.v,), ("v",)) if isinstance(b, _BadUnflattenBox) else ((), ()),
+        lambda _keys, _vals: 123,
+    )
+    bad_witness = get_registered_pytree_witness(_BadUnflattenBox)
+    assert bad_witness is not None
+    with pytest.raises(TypeError, match="did not return a CustomDataclassInstance"):
+        bad_witness.unflatten_fn(("v",), (1,))

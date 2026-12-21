@@ -207,6 +207,28 @@ def test_validated_newtype_identifiers_and_smart_constructors() -> None:
     assert isinstance(alg.validate_diff_order(0), Err)
     assert isinstance(alg.validate_diff_order(False), Err)
 
+    # Verify Tier-0 ml_switcheroo_types re-exported scalars, smart constructors, and witnesses
+    pos_res = alg.parse_positive_int(3)
+    assert isinstance(pos_res, Ok) and int(pos_res.value) == 3
+    nonneg_res = alg.parse_non_negative_int(0)
+    assert isinstance(nonneg_res, Ok) and int(nonneg_res.value) == 0
+    nnf_res = alg.parse_non_negative_float(0.5)
+    assert isinstance(nnf_res, Ok) and float(nnf_res.value) == 0.5
+    unit_res = alg.parse_unit_interval_float(0.25)
+    assert isinstance(unit_res, Ok) and float(unit_res.value) == 0.25
+    seed_res = alg.parse_seed_u32(42)
+    assert isinstance(seed_res, Ok) and int(seed_res.value) == 42
+    c_shape = alg.validate_concrete_shape((2, 4))
+    assert isinstance(c_shape, Valid) and tuple(c_shape.value) == (2, 4)
+
+    assert alg.FLOAT_EQ.eq(1.25, 1.25) is True
+    assert alg.FLOAT_ORD.compare(1.0, 2.0) is Ordering.LT
+    assert isinstance(alg.FLOAT_HASH.hash_value(1.25), int)
+    tup_int_eq = alg.tuple_eq(alg.INT_EQ)
+    tup_int_ord = alg.tuple_ord(alg.INT_ORD)
+    assert tup_int_eq.eq((1, 2), (1, 2)) is True
+    assert tup_int_ord.compare((1, 2), (1, 3)) is Ordering.LT
+
 
 def test_frontend_dialect_contract_and_defensive_branches() -> None:
     """Verify ZERO_CHEX_DIALECT_CONTRACT laws and cover all defensive branches in dialect.py."""
@@ -247,7 +269,8 @@ def test_frontend_dialect_contract_and_defensive_branches() -> None:
 
     assert alg.ZERO_CHEX_DEVICE_CODEC.encode(Device("gpu", 2)) == CompilerDevice("gpu", 2)
     assert alg.ZERO_CHEX_DEVICE_CODEC.decode(CompilerDevice("tpu", 1)) == Ok(Device("tpu", 1))
-    assert isinstance(alg.ZERO_CHEX_DEVICE_CODEC.decode(CompilerDevice("cpu", -1)), Err)
+    neg_dev = CompilerDevice.model_construct(device_type=alg.DeviceType.CPU, index=-1)
+    assert isinstance(alg.ZERO_CHEX_DEVICE_CODEC.decode(neg_dev), Err)
     assert isinstance(alg.ZERO_CHEX_DEVICE_CODEC.decode(CompilerDevice("webgpu", 0)), Err)
 
     # RNG discipline error branches
@@ -296,14 +319,19 @@ def test_typeclass_witnesses_monoidal_folds_and_proven_graph_pipeline() -> None:
     d_cpu0 = Device("cpu", 0)
     d_cpu1 = Device("cpu", 1)
     d_gpu0 = Device("gpu", 0)
+    d_custom = Device("custom_asic", 3)
 
     assert alg.DEVICE_EQ.eq(d_cpu0, Device("cpu", 0)) is True
     assert alg.DEVICE_EQ.neq(d_cpu0, d_gpu0) is True
+    assert alg.DEVICE_EQ.eq(d_custom, Device("custom_asic", 3)) is True
     assert alg.DEVICE_HASH.hash_value(d_cpu0) == alg.DEVICE_HASH.hash_value(Device("cpu", 0))
     assert alg.DEVICE_ORD.compare(d_cpu0, d_cpu1) is Ordering.LT
     assert alg.DEVICE_ORD.compare(d_gpu0, d_cpu1) is Ordering.GT
     assert alg.DEVICE_ORD.compare(d_cpu0, Device("cpu", 0)) is Ordering.EQ
     assert "Device(" in alg.DEVICE_PRETTY.render(d_cpu0)
+    t0_cpu0 = d_cpu0.to_tier0_device()
+    expected_t0 = alg.Tier0Device(device_type=alg.DeviceType.CPU, index=0)
+    assert t0_cpu0 is not None and alg.TIER0_DEVICE_EQ.eq(t0_cpu0, expected_t0)
 
     z1 = ZeroArray([1.0, 2.0], shape=(2,))
     z2 = ZeroArray([1.0, 2.0], shape=(2,))

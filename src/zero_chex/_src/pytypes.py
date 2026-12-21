@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from zero_chex.types import (
+    TREE_DEF_EQ,
     Array,
     ArrayBatched,
     ArrayDevice,
@@ -13,11 +14,18 @@ from zero_chex.types import (
     ArraySharded,
     ArrayTree,
     Device,
+    DeviceType,
+    DType,
     Numeric,
     PRNGKey,
     PyTreeDef,
+    PyTreeNodeTypeclass,
     Scalar,
     Shape,
+    TensorShape,
+    Tier0Device,
+    TreeDef,
+    parse_device_spec,
 )
 
 __all__ = [
@@ -30,10 +38,18 @@ __all__ = [
     "ArrayNumpyTree",
     "ArraySharded",
     "ArrayTree",
+    "DType",
     "Device",
+    "DeviceType",
     "Numeric",
     "PRNGKey",
     "PyTreeDef",
+    "PyTreeNodeTypeclass",
     "Scalar",
     "Shape",
+    "TREE_DEF_EQ",
+    "TensorShape",
+    "Tier0Device",
+    "TreeDef",
+    "parse_device_spec",
 ]

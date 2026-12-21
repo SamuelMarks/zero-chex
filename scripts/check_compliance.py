@@ -1,4 +1,4 @@
-"""Check API compliance against ml-ecosystem-snapshots v0.0.9, CHEX_TODO.md, and SEMANTIC_PLAN.md."""
+"""Check API compliance against ml-ecosystem-snapshots v0.0.11, CHEX_TODO.md, and SEMANTIC_PLAN.md."""
 
 from __future__ import annotations
 
@@ -75,7 +75,7 @@ def check_compliance(
     todo_path: str = "CHEX_TODO.md",
     plan_path: str = "SEMANTIC_PLAN.md",
 ) -> tuple[int, int, list[str]]:
-    """Validate that all API targets in ml-ecosystem-snapshots v0.0.9, CHEX_TODO.md, and SEMANTIC_PLAN.md exist.
+    """Validate that all API targets in ml-ecosystem-snapshots v0.0.11, CHEX_TODO.md, and SEMANTIC_PLAN.md exist.
 
     Args:
         todo_path: Path to CHEX_TODO.md.
@@ -100,7 +100,7 @@ def check_compliance(
 
     for symbol_name in minimum_snapshot_apis:
         assert symbol_name in exported_set and symbol_name in zero_members, (
-            f"Missing zero_chex.{symbol_name} (ml-ecosystem-snapshots v0.0.9)"
+            f"Missing zero_chex.{symbol_name} (ml-ecosystem-snapshots v0.0.11)"
         )
         implemented += 1
 

@@ -5,21 +5,38 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import NewType
 
-from ml_switcheroo_ir import (
+from ml_switcheroo_types import (
+    CanonicalAxisIndex,
+    DeviceType,
     Err,
     IdentifierKind,
     IdentifierParseError,
     Invalid,
     MeshAxisName,
     NodeId,
+    NonBoolInt,
     NonEmpty,
+    NonNegativeFloat,
+    NonNegativeInt,
     Ok,
     OpName,
+    PositiveInt,
     Result,
+    SeedU32,
     SsaValueName,
+    UnitIntervalFloat,
     Valid,
+    ValidatedShape,
     Validation,
     is_non_bool_int,
+    parse_canonical_axis,
+    parse_device_spec,
+    parse_non_negative_float,
+    parse_non_negative_int,
+    parse_positive_int,
+    parse_seed_u32,
+    parse_unit_interval_float,
+    validate_concrete_shape,
 )
 
 from zero_chex._algebra.errors import (
@@ -31,21 +48,25 @@ from zero_chex._algebra.errors import (
     ZeroChexDomainError,
 )
 
-CanonicalAxisIndex = NewType("CanonicalAxisIndex", int)
-ValidatedShape = NewType("ValidatedShape", tuple[int, ...])
 DimensionSymbol = NewType("DimensionSymbol", str)
 PlatformName = NewType("PlatformName", str)
 PositiveDeviceCount = NewType("PositiveDeviceCount", int)
 PositiveDiffOrder = NewType("PositiveDiffOrder", int)
 
-SUPPORTED_PLATFORMS: frozenset[str] = frozenset({"cpu", "gpu", "tpu"})
+SUPPORTED_PLATFORMS: frozenset[str] = frozenset(
+    {
+        DeviceType.CPU.value,
+        DeviceType.GPU.value,
+        DeviceType.TPU.value,
+    }
+)
 
 
 def validate_axis_index(
     axis: int,
     ndim: int,
 ) -> Result[ZeroChexDomainError, CanonicalAxisIndex]:
-    """Validate and canonicalize a signed axis index into ``[0, ndim)`` rejecting booleans.
+    """Validate and canonicalize a signed axis index into ``[0, ndim)`` via Tier-0 ``parse_canonical_axis``.
 
     Args:
         axis: Candidate signed integer axis index.
@@ -54,7 +75,8 @@ def validate_axis_index(
     Returns:
         ``Ok(CanonicalAxisIndex)`` when in-bounds, or ``Err(AxisDimensionDomainFault)``.
     """
-    if not is_non_bool_int(axis) or not is_non_bool_int(ndim) or ndim <= 0:
+    parsed = parse_canonical_axis(axis, ndim)
+    if isinstance(parsed, Err):
         return Err(
             AxisDimensionDomainFault(
                 axis=int(axis),
@@ -63,24 +85,14 @@ def validate_axis_index(
                 expected_desc="",
             )
         )
-    normalized = axis if axis >= 0 else ndim + axis
-    if normalized < 0 or normalized >= ndim:
-        return Err(
-            AxisDimensionDomainFault(
-                axis=axis,
-                ndim=ndim,
-                actual_dim=None,
-                expected_desc="",
-            )
-        )
-    return Ok(CanonicalAxisIndex(normalized))
+    return Ok(parsed.value)
 
 
 def validate_shape_dims(
     dims: Sequence[int],
     operation: str = "shape",
 ) -> Validation[NonEmpty[ZeroChexDomainError], ValidatedShape]:
-    """Applicatively validate every dimension in ``dims``, accumulating all errors into ``NonEmpty``.
+    """Applicatively validate ``dims`` via Tier-0 ``validate_concrete_shape``, accumulating ``ZeroChexDomainError``s.
 
     Args:
         dims: Candidate sequence of integer tensor dimensions.
@@ -89,31 +101,19 @@ def validate_shape_dims(
     Returns:
         ``Valid(ValidatedShape)`` when all dimensions are non-boolean non-negative ints, else ``Invalid``.
     """
-    faults: list[ZeroChexDomainError] = []
-    cleaned: list[int] = []
+    validated = validate_concrete_shape(dims)
+    if isinstance(validated, Valid):
+        return Valid(validated.value)
     raw_tuple = tuple(int(d) for d in dims)
-    for idx, dim in enumerate(dims):
-        if not is_non_bool_int(dim):
-            faults.append(
-                ShapeRankDomainFault(
-                    actual_shape=raw_tuple,
-                    expected_pattern="tuple[NonNegativeInt, ...]",
-                    operation=f"{operation}: dimension[{idx}] must be a non-boolean int, got {dim!r}",
-                )
-            )
-        elif dim < 0:
-            faults.append(
-                ShapeRankDomainFault(
-                    actual_shape=raw_tuple,
-                    expected_pattern="tuple[NonNegativeInt, ...]",
-                    operation=f"{operation}: dimension[{idx}] must be >= 0, got {dim}",
-                )
-            )
-        else:
-            cleaned.append(dim)
-    if faults:
-        return Invalid(NonEmpty(head=faults[0], tail=tuple(faults[1:])))
-    return Valid(ValidatedShape(tuple(cleaned)))
+    faults: list[ZeroChexDomainError] = [
+        ShapeRankDomainFault(
+            actual_shape=raw_tuple,
+            expected_pattern="tuple[NonNegativeInt, ...]",
+            operation=f"{operation}: {err.reason}",
+        )
+        for err in validated.errors
+    ]
+    return Invalid(NonEmpty(head=faults[0], tail=tuple(faults[1:])))
 
 
 def parse_dimension_symbol(raw: str) -> Result[ZeroChexDomainError, DimensionSymbol]:
@@ -143,28 +143,28 @@ def parse_platform_name(
     *,
     label: str = "device type",
 ) -> Result[ZeroChexDomainError, PlatformName]:
-    """Validate a compute platform or backend name into a canonical lowercase ``PlatformName``.
+    """Validate a compute platform or backend name via Tier-0 ``parse_device_spec`` into ``PlatformName``.
 
     Args:
         raw: Candidate platform identifier (e.g. ``"cpu"``, ``"gpu"``, ``"tpu"``).
         label: Diagnostic label (``"device type"`` or ``"backend"``) used in error formatting.
 
     Returns:
-        ``Ok(PlatformName)`` on supported platforms, else ``Err(DevicePlacementDomainFault)``.
+        ``Ok(PlatformName)`` on supported Chex platforms, else ``Err(DevicePlacementDomainFault)``.
     """
-    normalized = raw.strip().lower()
-    if normalized not in SUPPORTED_PLATFORMS:
-        return Err(
-            DevicePlacementDomainFault(
-                detail=f"Unknown {label}: {raw}",
-                is_unknown_platform=True,
-            )
+    parsed = parse_device_spec(raw)
+    if isinstance(parsed, Ok) and parsed.value.device_type.value in SUPPORTED_PLATFORMS:
+        return Ok(PlatformName(parsed.value.device_type.value))
+    return Err(
+        DevicePlacementDomainFault(
+            detail=f"Unknown {label}: {raw}",
+            is_unknown_platform=True,
         )
-    return Ok(PlatformName(normalized))
+    )
 
 
 def validate_positive_device_count(n: int) -> Result[ZeroChexDomainError, PositiveDeviceCount]:
-    """Validate a strictly positive simulated host CPU device count rejecting booleans.
+    """Validate a strictly positive simulated host CPU device count via Tier-0 ``parse_positive_int``.
 
     Args:
         n: Candidate simulated CPU device count.
@@ -172,18 +172,19 @@ def validate_positive_device_count(n: int) -> Result[ZeroChexDomainError, Positi
     Returns:
         ``Ok(PositiveDeviceCount)`` if ``n >= 1`` and non-boolean, else ``Err(DevicePlacementDomainFault)``.
     """
-    if not is_non_bool_int(n) or n < 1:
+    parsed = parse_positive_int(n)
+    if isinstance(parsed, Err):
         return Err(
             DevicePlacementDomainFault(
                 detail=f"Number of CPU devices must be >= 1, got {n}.",
                 is_unknown_platform=True,
             )
         )
-    return Ok(PositiveDeviceCount(n))
+    return Ok(PositiveDeviceCount(int(parsed.value)))
 
 
 def validate_diff_order(order: int) -> Result[ZeroChexDomainError, PositiveDiffOrder]:
-    """Validate a strictly positive numerical differentiation order rejecting booleans.
+    """Validate a strictly positive numerical differentiation order via Tier-0 ``parse_positive_int``.
 
     Args:
         order: Candidate differentiation order.
@@ -191,7 +192,8 @@ def validate_diff_order(order: int) -> Result[ZeroChexDomainError, PositiveDiffO
     Returns:
         ``Ok(PositiveDiffOrder)`` if ``order >= 1`` and non-boolean, else ``Err(NumericalGradDomainFault)``.
     """
-    if not is_non_bool_int(order) or order < 1:
+    parsed = parse_positive_int(order)
+    if isinstance(parsed, Err):
         return Err(
             NumericalGradDomainFault(
                 arg_index=0,
@@ -202,7 +204,7 @@ def validate_diff_order(order: int) -> Result[ZeroChexDomainError, PositiveDiffO
                 detail="Differentiation order must be at least 1.",
             )
         )
-    return Ok(PositiveDiffOrder(order))
+    return Ok(PositiveDiffOrder(int(parsed.value)))
 
 
 __all__ = [
@@ -210,16 +212,30 @@ __all__ = [
     "DimensionSymbol",
     "MeshAxisName",
     "NodeId",
+    "NonBoolInt",
+    "NonNegativeFloat",
+    "NonNegativeInt",
     "OpName",
     "PlatformName",
     "PositiveDeviceCount",
     "PositiveDiffOrder",
+    "PositiveInt",
     "SUPPORTED_PLATFORMS",
+    "SeedU32",
     "SsaValueName",
+    "UnitIntervalFloat",
     "ValidatedShape",
+    "is_non_bool_int",
+    "parse_canonical_axis",
     "parse_dimension_symbol",
+    "parse_non_negative_float",
+    "parse_non_negative_int",
     "parse_platform_name",
+    "parse_positive_int",
+    "parse_seed_u32",
+    "parse_unit_interval_float",
     "validate_axis_index",
+    "validate_concrete_shape",
     "validate_diff_order",
     "validate_positive_device_count",
     "validate_shape_dims",

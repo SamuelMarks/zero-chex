@@ -83,12 +83,12 @@ repos:
         name: Check API Parity against Snapshot
         entry: ./setup_dev_env.sh --exec python3 scripts/check_api_parity.py
         language: system
-        files: ^(src/.*\.py|chex_api_snapshot\.json|scripts/check_api_parity\.py)$
+        files: ^(src/.*\.py|scripts/check_api_parity\.py)$
         pass_filenames: false
 
       - id: check-test-parity
         name: Check Test Coverage against Snapshot
         entry: ./setup_dev_env.sh --exec python3 scripts/check_test_parity.py
         language: system
-        files: ^(src/.*\.py|tests/.*\.py|chex_api_snapshot\.json|scripts/check_test_parity\.py)$
+        files: ^(src/.*\.py|tests/.*\.py|scripts/check_test_parity\.py)$
         pass_filenames: false

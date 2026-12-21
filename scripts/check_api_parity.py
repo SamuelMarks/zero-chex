@@ -1,11 +1,10 @@
-"""Verify API parity of zero_chex against ml-ecosystem-snapshots v0.0.9 and chex_api_snapshot.json."""
+"""Verify API parity of zero_chex exclusively against ml-ecosystem-snapshots v0.0.11 (chex_v0.1.92.json)."""
 
 from __future__ import annotations
 
 import importlib
 import importlib.resources
 import inspect
-import json
 import os
 import re
 import sys
@@ -16,20 +15,48 @@ from ml_ecosystem_snapshots import (
     EnvelopeAndHydratedPhase,
     Invalid,
     ProvenSnapshot,
+    audit_module_sources,
     extract_snapshot,
     format_snapshot_error,
+    load_op_schema_catalog,
     prove_envelope_valid,
     upgrade_to_hydrated,
 )
+from ml_ecosystem_snapshots.cli.resolver import resolve_snapshot_path
 from ml_ecosystem_snapshots.frameworks.chex import CANONICAL_CHEX_OPS
 from ml_ecosystem_snapshots.serialization import load_json_data
-from ml_switcheroo_ir import Err
+from ml_switcheroo_types import Err, Ok
 
 import zero_chex
 
-DEFAULT_CACHED_CHEX_SNAPSHOT: str = str(
-    importlib.resources.files("ml_ecosystem_snapshots.snapshots").joinpath("chex_v0.1.92.json")
+MERGED_WAVE05_CHEX_SYMBOLS: frozenset[str] = frozenset(
+    {
+        "ArrayDType",
+        "ArrayNumpy",
+        "ChexVariantType",
+        "ChexifyChecks",
+        "PRNGKey",
+        "assert_tree_all_finite",
+        "assert_trees_all_close",
+        "assert_trees_all_close_ulp",
+        "assert_trees_all_equal",
+    }
 )
+
+
+def resolve_default_chex_snapshot() -> str:
+    """Resolve ``chex_v0.1.92.json`` via ``ml_ecosystem_snapshots.cli.resolver.resolve_snapshot_path``.
+
+    Returns:
+        Filesystem path to ``chex_v0.1.92.json`` inside ``ml_ecosystem_snapshots``.
+    """
+    resolved = resolve_snapshot_path("chex")
+    if isinstance(resolved, Ok):
+        return str(resolved.value)
+    return str(importlib.resources.files("ml_ecosystem_snapshots.snapshots").joinpath("chex_v0.1.92.json"))
+
+
+DEFAULT_CACHED_CHEX_SNAPSHOT: str = resolve_default_chex_snapshot()
 
 REQUIRED_SUBMODULES: tuple[str, ...] = (
     "assertions",
@@ -79,7 +106,7 @@ REQUIRED_CLASS_FIELDS: dict[str, tuple[str, ...]] = {
 
 
 def _collect_hydrated_names(proven: ProvenSnapshot[EnvelopeAndHydratedPhase]) -> set[str]:
-    """Collect bare Chex symbol names from a hydrated ``ProvenSnapshot[EnvelopeAndHydratedPhase]``.
+    """Collect bare Chex symbol and alias names from a hydrated ``ProvenSnapshot[EnvelopeAndHydratedPhase]``.
 
     Args:
         proven: Verified and hydrated ``ProvenSnapshot`` witness.
@@ -87,28 +114,28 @@ def _collect_hydrated_names(proven: ProvenSnapshot[EnvelopeAndHydratedPhase]) ->
     Returns:
         Set of bare Chex API symbol names.
     """
-    return {
-        ref.api_path.split(".", 1)[1]
-        for _cat_name, refs in proven.hydrated_categories
-        for ref in refs
-        if ref.api_path and "." in ref.api_path
-    }
+    names: set[str] = set()
+    for _cat_name, refs in proven.hydrated_categories:
+        for ref in refs:
+            if ref.api_path and "." in ref.api_path:
+                names.add(ref.api_path.split(".", 1)[1])
+            for alias in ref.aliases or ():
+                if "." in alias:
+                    names.add(alias.split(".", 1)[1])
+    return names
 
 
-def load_cached_proven_chex_names(cached_path: str) -> set[str]:
-    """Load, prove, and hydrate a JSON snapshot file on disk into verified Chex symbol names.
+def load_proven_chex_snapshot(cached_path: str) -> ProvenSnapshot[EnvelopeAndHydratedPhase] | None:
+    """Load, prove, and hydrate a Chex snapshot JSON envelope into ``ProvenSnapshot[EnvelopeAndHydratedPhase]``.
 
     Args:
-        cached_path: Filesystem path to a Chex snapshot JSON envelope.
+        cached_path: Filesystem path to ``chex_v0.1.92.json``.
 
     Returns:
-        Set of hydrated Chex API symbol names, or an empty set if ``cached_path`` does not exist.
-
-    Raises:
-        AssertionError: If the file exists on disk but fails JSON, envelope, or hydration proof checks.
+        Hydrated ``ProvenSnapshot[EnvelopeAndHydratedPhase]``, or ``None`` if ``cached_path`` does not exist.
     """
     if not os.path.exists(cached_path):
-        return set()
+        return None
     loaded = load_json_data(cached_path)
     assert not isinstance(loaded, Err) and isinstance(loaded.value, dict), (
         f"Failed loading snapshot JSON at {cached_path}"
@@ -121,16 +148,47 @@ def load_cached_proven_chex_names(cached_path: str) -> set[str]:
     assert not isinstance(hyd_val, Invalid), (
         f"Failed hydrating snapshot at {cached_path}: {format_snapshot_error(hyd_val.errors.head)}"
     )
-    return _collect_hydrated_names(hyd_val.value)
+    return hyd_val.value
+
+
+def load_cached_proven_chex_names(cached_path: str) -> set[str]:
+    """Load, prove, and hydrate a JSON snapshot file on disk into verified Chex symbol names.
+
+    Args:
+        cached_path: Filesystem path to a Chex snapshot JSON envelope.
+
+    Returns:
+        Set of hydrated Chex API symbol names, or an empty set if ``cached_path`` does not exist.
+    """
+    proven = load_proven_chex_snapshot(cached_path)
+    if proven is None:
+        return set()
+    return _collect_hydrated_names(proven)
+
+
+def load_chex_catalog_names() -> set[str]:
+    """Load operator names and aliases from ``ml_ecosystem_snapshots`` ``catalogs/chex_ops.json``.
+
+    Returns:
+        Set of operator and alias names defined in ``catalogs/chex_ops.json``.
+    """
+    cat_res = load_op_schema_catalog("chex")
+    assert isinstance(cat_res, Ok), f"load_op_schema_catalog('chex') failed: {cat_res}"
+    names: set[str] = set()
+    for schema in cat_res.value.values():
+        names.add(schema.name)
+        for alias in schema.aliases:
+            names.add(alias)
+    return names
 
 
 def extract_proven_chex_snapshot_names(
     cached_snapshot_path: str = DEFAULT_CACHED_CHEX_SNAPSHOT,
 ) -> set[str]:
-    """Extract and hydrate ``ProvenSnapshot[EnvelopeAndHydratedPhase]`` Chex symbol names via v0.0.9 APIs.
+    """Extract and hydrate ``ProvenSnapshot[EnvelopeAndHydratedPhase]`` Chex symbol names via v0.0.11 APIs.
 
     Args:
-        cached_snapshot_path: Path to the bundled or cached ``chex_v0.1.92.json`` snapshot envelope.
+        cached_snapshot_path: Path to the bundled ``chex_v0.1.92.json`` snapshot envelope.
 
     Returns:
         Union of hydrated Chex API symbol names from live ``extract_snapshot("chex")`` and ``cached_snapshot_path``.
@@ -147,10 +205,10 @@ def extract_proven_chex_snapshot_names(
 
 
 def extract_snapshot_param_names(signature_str: str) -> list[str]:
-    """Extract parameter names from a snapshot signature string.
+    """Extract parameter names from a formatted signature string.
 
     Args:
-        signature_str: The raw signature string from chex_api_snapshot.json.
+        signature_str: The raw signature string to parse.
 
     Returns:
         Ordered list of parameter names.
@@ -199,21 +257,20 @@ def _clean_param_name(token: str) -> str:
     return re.sub(r"^\*+", "", base)
 
 
-def check_api_parity(snapshot_path: str = "chex_api_snapshot.json") -> tuple[int, list[str]]:
-    """Run API parity validation against ml-ecosystem-snapshots v0.0.9 and chex_api_snapshot.json.
+def check_api_parity(snapshot_path: str = DEFAULT_CACHED_CHEX_SNAPSHOT) -> tuple[int, list[str]]:
+    """Run API parity validation exclusively against ml-ecosystem-snapshots v0.0.11 (chex_v0.1.92.json).
 
     Args:
-        snapshot_path: Path to chex_api_snapshot.json.
+        snapshot_path: Path to ``chex_v0.1.92.json`` resolved via ``ml_ecosystem_snapshots``.
 
     Returns:
         Tuple of (verified_minimum_symbol_count, error_messages_list).
     """
-    with open(snapshot_path, encoding="utf-8") as file_handle:
-        chex_api: dict[str, dict[str, str]] = json.load(file_handle)
+    proven = load_proven_chex_snapshot(snapshot_path)
+    assert proven is not None, f"Snapshot file not found at {snapshot_path}"
 
     zero_chex_members = dict(inspect.getmembers(zero_chex))
     zero_chex_all = set(zero_chex.__all__)
-    chex_all = set(chex_api.keys())
 
     for submod_rel in REQUIRED_SUBMODULES:
         full_mod_name = f"zero_chex.{submod_rel}"
@@ -221,9 +278,17 @@ def check_api_parity(snapshot_path: str = "chex_api_snapshot.json") -> tuple[int
         assert inspect.getdoc(mod), f"Submodule {full_mod_name} is missing a module docstring."
 
     canonical_names = {spec.name for spec in CANONICAL_CHEX_OPS}
-    snapshot_names = extract_proven_chex_snapshot_names()
+    snapshot_names = extract_proven_chex_snapshot_names(snapshot_path)
+    catalog_names = load_chex_catalog_names()
 
-    required_minimum_symbols = chex_all | canonical_names | snapshot_names
+    assert MERGED_WAVE05_CHEX_SYMBOLS <= snapshot_names, (
+        f"Missing Wave 05 merged Chex symbols: {sorted(MERGED_WAVE05_CHEX_SYMBOLS - snapshot_names)}"
+    )
+    assert len(snapshot_names | catalog_names) >= 95, (
+        f"Expected >= 95 combined Chex snapshot + catalog symbols, got {len(snapshot_names | catalog_names)}"
+    )
+
+    required_minimum_symbols = canonical_names | snapshot_names
     missing_in_zero = required_minimum_symbols - zero_chex_all
     assert not missing_in_zero, f"Missing minimum required symbols in zero_chex.__all__: {sorted(missing_in_zero)}"
 
@@ -233,18 +298,22 @@ def check_api_parity(snapshot_path: str = "chex_api_snapshot.json") -> tuple[int
         for field_name in field_names:
             assert field_name in static_members, f"Class {cls_name} is missing required field/attribute '{field_name}'"
 
-    for name in sorted(chex_all.intersection(zero_chex_all)):
-        chex_info = chex_api[name]
-        obj = zero_chex_members[name]
-        if chex_info.get("kind") == "function" and callable(obj):
-            assert inspect.getdoc(obj), f"Function {name} is missing a docstring"
-            sig_zero = inspect.signature(obj)
-            zero_params = list(sig_zero.parameters.keys())
-            snap_params = extract_snapshot_param_names(chex_info.get("signature", "()"))
-            prefix_len = len(snap_params) - (1 if snap_params and snap_params[-1] == "check_kwargs" else 0)
-            assert not snap_params or zero_params[:prefix_len] == snap_params[:prefix_len], (
-                f"{name} parameter mismatch: snapshot={snap_params}, zero={zero_params}"
-            )
+    for _cat_name, refs in proven.hydrated_categories:
+        for ref in refs:
+            if "." not in ref.api_path:
+                continue
+            name = ref.api_path.split(".", 1)[1]
+            obj = zero_chex_members[name]
+            if ref.kind == "function" and callable(obj):
+                assert inspect.getdoc(obj), f"Function {name} is missing a docstring"
+
+    init_src_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src", "zero_chex", "__init__.py"))
+    with open(init_src_path, encoding="utf-8") as src_handle:
+        init_source = src_handle.read()
+    audit_res = audit_module_sources({"zero_chex": init_source}, proven)
+    assert not isinstance(audit_res, Invalid), (
+        f"audit_module_sources failed: {format_snapshot_error(audit_res.errors.head)}"
+    )
 
     return len(required_minimum_symbols), []
 

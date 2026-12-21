@@ -5,6 +5,17 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 
 from ml_switcheroo_compiler.core.device import Device as CompilerDevice
+from ml_switcheroo_types import Ok
+from ml_switcheroo_types.device import (
+    DEVICE_EQ as TIER0_DEVICE_EQ,
+)
+from ml_switcheroo_types.device import (
+    Device as Tier0Device,
+)
+from ml_switcheroo_types.device import (
+    DeviceType,
+    parse_device_spec,
+)
 from zero_jax._types import PyTreeLeaf as JaxPyTreeLeaf
 
 from zero_chex._algebra.errors import (
@@ -46,27 +57,61 @@ from zero_chex.types import (
 
 
 def _coerce_device_item(
-    item: DeviceProtocol | CompilerDevice | JaxPyTreeLeaf,
+    item: DeviceProtocol | CompilerDevice | Tier0Device | JaxPyTreeLeaf,
 ) -> DeviceProtocol:
-    """Convert a device object or string identifier (e.g. 'cpu:0') into a DeviceProtocol.
+    """Convert a device object or string identifier into a ``DeviceProtocol`` via Tier-0 ``parse_device_spec``.
 
     Args:
-        item: DeviceProtocol, CompilerDevice, or string device identifier.
+        item: DeviceProtocol, CompilerDevice, Tier0Device, or string device identifier.
 
     Returns:
         Normalized DeviceProtocol instance.
     """
     if isinstance(item, CompilerDevice):
+        parsed_comp = parse_device_spec(f"{item.type}:{item.index}")
+        if isinstance(parsed_comp, Ok) and parsed_comp.value.device_type in (
+            DeviceType.CPU,
+            DeviceType.GPU,
+            DeviceType.CUDA,
+            DeviceType.ROCM,
+            DeviceType.TPU,
+        ):
+            return Device.from_tier0_device(parsed_comp.value)
         return Device(item.type.lower(), item.index)
+    if isinstance(item, Tier0Device):
+        return Device.from_tier0_device(item)
     if isinstance(item, DeviceProtocol):
         return Device(item.platform.lower(), item.id)
     raw = str(item).strip().lower()
+    parsed_raw = parse_device_spec(raw)
+    if isinstance(parsed_raw, Ok) and parsed_raw.value.device_type in (
+        DeviceType.CPU,
+        DeviceType.GPU,
+        DeviceType.CUDA,
+        DeviceType.ROCM,
+        DeviceType.TPU,
+    ):
+        return Device.from_tier0_device(parsed_raw.value)
     if "index=" in raw and "'" in raw:
         return Device(raw.split("'", 2)[1], int(raw.split("index=", 1)[1].split()[0]))
-    if ":" in raw:
-        plat, idx_str = raw.split(":", 1)
-        return Device(plat, int(idx_str))
-    return Device(raw if raw in ("cpu", "gpu", "tpu") else "cpu", 0)
+    return Device(DeviceType.CPU.value, 0)
+
+
+def _devices_match(actual: DeviceProtocol, expected: DeviceProtocol) -> bool:
+    """Compare two ``DeviceProtocol`` descriptors delegating to Tier-0 ``DEVICE_EQ`` when representable.
+
+    Args:
+        actual: Device descriptor discovered on a PyTree leaf.
+        expected: Target device descriptor requested by caller.
+
+    Returns:
+        True when both descriptors resolve to equal devices.
+    """
+    parsed_a = parse_device_spec(f"{actual.platform}:{actual.id}")
+    parsed_e = parse_device_spec(f"{expected.platform}:{expected.id}")
+    if isinstance(parsed_a, Ok) and isinstance(parsed_e, Ok):
+        return actual.platform == expected.platform and TIER0_DEVICE_EQ.eq(parsed_a.value, parsed_e.value)
+    return actual == expected
 
 
 def _extract_sharding_obj(
@@ -358,7 +403,7 @@ def assert_tree_is_on_device(
                 include_default_message=include_default_message,
                 exception_type=exception_type,
             )
-        if device is not None and any(d != device for d in devs):
+        if device is not None and any(not _devices_match(d, device) for d in devs):
             _raise_chex_error(
                 f"Leaf device mismatch: got {devs}, expected {device}.",
                 custom_message=custom_message,

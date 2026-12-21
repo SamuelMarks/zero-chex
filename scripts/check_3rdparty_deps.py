@@ -14,6 +14,7 @@ from collections.abc import Callable, Iterable, Mapping
 ALLOWED_3RD_PARTY_SRC: frozenset[str] = frozenset(
     {
         "typing_extensions",
+        "ml_switcheroo_types",
         "ml_switcheroo_ir",
         "ml_switcheroo_compiler",
         "zero_chex",

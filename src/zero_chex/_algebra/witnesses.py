@@ -1,4 +1,4 @@
-"""Explicit typeclass witnesses, monoidal PyTree folds, and ProvenGraph IR verification for zero-chex."""
+"""Explicit Tier-0 typeclass witnesses, monoidal PyTree folds, and ProvenGraph IR verification for zero-chex."""
 
 from __future__ import annotations
 
@@ -12,21 +12,10 @@ from ml_switcheroo_ir import (
     AcyclicAndSchemaPhase,
     AcyclicSchemaShardingPhase,
     AcyclicSortedPhase,
-    Eq,
-    Err,
     FrozenLogicalGraph,
     GraphCycleDiagnosticError,
-    HashableWitness,
-    Invalid,
     LogicalGraph,
-    Monoid,
-    NodeId,
-    Ok,
-    Ord,
-    Ordering,
-    Pretty,
     ProvenGraph,
-    Result,
     SchemaValidationBatchError,
     ShardingValidationBatchError,
     freeze_graph,
@@ -34,11 +23,59 @@ from ml_switcheroo_ir import (
     upgrade_to_schema_valid,
     upgrade_to_sharding_valid,
 )
-from ml_switcheroo_ir.typeclasses.algebra import (
+from ml_switcheroo_types import (
     BOOL_ALL_MONOID,
     BOOL_ANY_MONOID,
+    FLOAT_EQ,
+    FLOAT_HASH,
+    FLOAT_ORD,
+    INT_EQ,
+    INT_HASH,
+    INT_ORD,
+    STR_EQ,
+    STR_HASH,
+    STR_ORD,
+    TREE_DEF_EQ,
+    TREE_DEF_HASH,
+    TREE_DEF_PRETTY,
+    DeviceType,
+    Eq,
+    Err,
+    HashableWitness,
+    Invalid,
+    Monoid,
+    NodeId,
+    Ok,
+    Ord,
+    Ordering,
+    Pretty,
+    PyTreeNodeTypeclass,
+    Result,
+    TreeDef,
+    contramap_hash,
+    contramap_ord,
     frozenset_union_monoid,
+    lexical_pair_ord,
+    pair_hash_witness,
+    parse_device_spec,
+    tuple_eq,
     tuple_monoid,
+    tuple_ord,
+)
+from ml_switcheroo_types.device import (
+    DEVICE_EQ as TIER0_DEVICE_EQ,
+)
+from ml_switcheroo_types.device import (
+    DEVICE_HASH as TIER0_DEVICE_HASH,
+)
+from ml_switcheroo_types.device import (
+    DEVICE_ORD as TIER0_DEVICE_ORD,
+)
+from ml_switcheroo_types.device import (
+    DEVICE_PRETTY as TIER0_DEVICE_PRETTY,
+)
+from ml_switcheroo_types.device import (
+    Device as Tier0Device,
 )
 
 from zero_chex._algebra.errors import IrUpstreamDomainFault, ZeroChexDomainError
@@ -47,35 +84,28 @@ from zero_chex.types import Device, PyTreeDef, ZeroArray
 _T = TypeVar("_T")
 _M = TypeVar("_M")
 
+_DEVICE_PAIR_ORD: Ord[tuple[str, int]] = lexical_pair_ord(STR_ORD, INT_ORD)
+_DEVICE_PAIR_HASH: HashableWitness[tuple[str, int]] = pair_hash_witness(STR_HASH, INT_HASH)
 
-def _compare_devices(lhs: Device, rhs: Device) -> Ordering:
-    """Compare two ``Device`` descriptors lexicographically by ``(platform, id)``.
+
+def _device_key(dev: Device) -> tuple[str, int]:
+    """Project a ``zero_chex.Device`` through its Tier-0 ``Device`` backing into ``(platform, id)``.
 
     Args:
-        lhs: Left-hand ``Device`` descriptor.
-        rhs: Right-hand ``Device`` descriptor.
+        dev: ``zero_chex.Device`` descriptor.
 
     Returns:
-        ``Ordering.LT``, ``Ordering.EQ``, or ``Ordering.GT``.
+        Normalized ``(platform, id)`` pair.
     """
-    key_l = (lhs.platform, lhs.id)
-    key_r = (rhs.platform, rhs.id)
-    if key_l < key_r:
-        return Ordering.LT
-    if key_l > key_r:
-        return Ordering.GT
-    return Ordering.EQ
+    tier0 = dev.to_tier0_device()
+    if tier0 is not None:
+        return (tier0.device_type.value, tier0.index)
+    return (dev.platform, dev.id)
 
 
-DEVICE_EQ: Eq[Device] = Eq(eq=lambda lhs, rhs: lhs.platform == rhs.platform and lhs.id == rhs.id)
-DEVICE_HASH: HashableWitness[Device] = HashableWitness(
-    eq_witness=DEVICE_EQ,
-    hash_value=lambda dev: hash((dev.platform, dev.id)),
-)
-DEVICE_ORD: Ord[Device] = Ord(
-    eq_witness=DEVICE_EQ,
-    compare=_compare_devices,
-)
+DEVICE_ORD: Ord[Device] = contramap_ord(_DEVICE_PAIR_ORD, _device_key)
+DEVICE_EQ: Eq[Device] = DEVICE_ORD.eq_witness
+DEVICE_HASH: HashableWitness[Device] = contramap_hash(_DEVICE_PAIR_HASH, _device_key)
 DEVICE_PRETTY: Pretty[Device] = Pretty(render=repr)
 
 ZERO_ARRAY_EQ: Eq[ZeroArray] = Eq(eq=lambda lhs, rhs: lhs == rhs)
@@ -85,10 +115,12 @@ ZERO_ARRAY_HASH: HashableWitness[ZeroArray] = HashableWitness(
 )
 ZERO_ARRAY_PRETTY: Pretty[ZeroArray] = Pretty(render=repr)
 
-PYTREE_DEF_EQ: Eq[PyTreeDef] = Eq(eq=lambda lhs, rhs: lhs == rhs)
+PYTREE_DEF_EQ: Eq[PyTreeDef] = Eq(
+    eq=lambda lhs, rhs: lhs.matches_tree_def(rhs) and lhs == rhs,
+)
 PYTREE_DEF_HASH: HashableWitness[PyTreeDef] = HashableWitness(
     eq_witness=PYTREE_DEF_EQ,
-    hash_value=hash,
+    hash_value=lambda tdef: hash((TREE_DEF_HASH.hash_value(tdef.to_tree_def()), tdef)),
 )
 PYTREE_DEF_PRETTY: Pretty[PyTreeDef] = Pretty(render=repr)
 
@@ -265,23 +297,47 @@ __all__ = [
     "DEVICE_HASH",
     "DEVICE_ORD",
     "DEVICE_PRETTY",
+    "DeviceType",
+    "FLOAT_EQ",
+    "FLOAT_HASH",
+    "FLOAT_ORD",
     "FROZEN_LOGICAL_GRAPH_EQ",
     "FROZEN_LOGICAL_GRAPH_HASH",
     "FrozenLogicalGraph",
+    "INT_EQ",
+    "INT_HASH",
+    "INT_ORD",
+    "Ordering",
     "PYTREE_DEF_EQ",
     "PYTREE_DEF_HASH",
     "PYTREE_DEF_PRETTY",
     "ProvenGraph",
+    "PyTreeNodeTypeclass",
+    "STR_EQ",
+    "STR_HASH",
+    "STR_ORD",
+    "TIER0_DEVICE_EQ",
+    "TIER0_DEVICE_HASH",
+    "TIER0_DEVICE_ORD",
+    "TIER0_DEVICE_PRETTY",
+    "TREE_DEF_EQ",
+    "TREE_DEF_HASH",
+    "TREE_DEF_PRETTY",
+    "Tier0Device",
+    "TreeDef",
     "ZERO_ARRAY_EQ",
     "ZERO_ARRAY_HASH",
     "ZERO_ARRAY_PRETTY",
     "compile_verified_chex_graph",
     "freeze_chex_graph",
     "optimize_proven_chex_graph",
+    "parse_device_spec",
     "prove_chex_graph_acyclic",
     "pytree_fold_map",
     "pytree_leaves_all",
     "pytree_leaves_any",
+    "tuple_eq",
+    "tuple_ord",
     "upgrade_chex_graph_schema",
     "upgrade_chex_graph_sharding",
 ]

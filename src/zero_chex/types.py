@@ -14,15 +14,30 @@ from ml_switcheroo_compiler.core.dtype import DType as CompilerDType
 from ml_switcheroo_compiler.core.tensor import Tensor as CompilerTensor
 from ml_switcheroo_compiler.ops import array as _compiler_array
 from ml_switcheroo_compiler.tracing.tracer import ProxyTensor
-from ml_switcheroo_ir import (
+from ml_switcheroo_ir import LogicalNode
+from ml_switcheroo_types import (
+    TREE_DEF_EQ,
+    AuxKey,
     DimensionType,
     DType,
-    LogicalNode,
+    Ok,
     PartitionSpec,
+    PyTreeNodeTypeclass,
     SymInt,
     SymNode,
     TensorShape,
     TensorSpec,
+    TreeDef,
+)
+from ml_switcheroo_types.device import (
+    DEVICE_EQ as TIER0_DEVICE_EQ,
+)
+from ml_switcheroo_types.device import (
+    Device as Tier0Device,
+)
+from ml_switcheroo_types.device import (
+    DeviceType,
+    parse_device_spec,
 )
 from zero_jax.numpy import ndarray as JaxNdarray
 from zero_jax.sharding import NamedSharding, SingleDeviceSharding
@@ -326,17 +341,40 @@ class MappableDataclassProtocol(Protocol):
 
 
 class Device:
-    """Concrete compute device descriptor implementing DeviceProtocol."""
+    """Concrete compute device descriptor implementing DeviceProtocol backed by Tier-0 Device."""
 
     def __init__(self, platform: str = "cpu", id: int = 0) -> None:
-        """Initialize a Device descriptor.
+        """Initialize a Device descriptor backed by Tier-0 ``ml_switcheroo_types.device.Device``.
 
         Args:
             platform: The device platform name ('cpu', 'gpu', or 'tpu').
             id: The integer device index.
         """
+        parsed = parse_device_spec(f"{platform}:{id}")
+        self._tier0_device: Tier0Device | None = parsed.value if isinstance(parsed, Ok) else None
         self._platform = platform
         self._id = id
+
+    @classmethod
+    def from_tier0_device(cls, tier0_dev: Tier0Device) -> Device:
+        """Construct a Chex ``Device`` from a Tier-0 ``ml_switcheroo_types.device.Device``.
+
+        Args:
+            tier0_dev: Canonical Tier-0 ``Device`` instance.
+
+        Returns:
+            Corresponding Chex ``Device`` normalizing ``cuda``/``rocm`` to ``'gpu'``.
+        """
+        plat = "gpu" if tier0_dev.device_type in (DeviceType.CUDA, DeviceType.ROCM) else tier0_dev.device_type.value
+        return cls(platform=plat, id=tier0_dev.index)
+
+    def to_tier0_device(self) -> Tier0Device | None:
+        """Return the backing Tier-0 ``ml_switcheroo_types.device.Device`` when representable.
+
+        Returns:
+            Tier-0 ``Device`` instance or ``None`` for synthetic unknown platforms.
+        """
+        return self._tier0_device
 
     @property
     def platform(self) -> str:
@@ -357,7 +395,7 @@ class Device:
         return self._id
 
     def __eq__(self, other: PyTree | PyTreeDef) -> bool:
-        """Compare two Device instances for structural equality.
+        """Compare two Device instances for structural equality via Tier-0 ``DEVICE_EQ``.
 
         Args:
             other: Another device to compare against.
@@ -365,6 +403,8 @@ class Device:
         Returns:
             True if both have identical platform and id.
         """
+        if isinstance(other, Device) and self._tier0_device is not None and other._tier0_device is not None:
+            return self._platform == other._platform and TIER0_DEVICE_EQ.eq(self._tier0_device, other._tier0_device)
         if isinstance(other, DeviceProtocol):
             return self._platform == other.platform and self._id == other.id
         return False
@@ -908,6 +948,46 @@ class PyTreeDef:
             return 1
         return sum(child.num_leaves for child in self._children)
 
+    def to_tree_def(self) -> TreeDef:
+        """Project this ``PyTreeDef`` onto a Tier-0 ``ml_switcheroo_types.pytree.TreeDef`` witness.
+
+        Returns:
+            Corresponding immutable Tier-0 ``TreeDef`` structure.
+        """
+        node_cls: type = (
+            type(None)
+            if self._node_type == "leaf"
+            else (
+                list
+                if self._node_type == "list"
+                else (
+                    tuple
+                    if self._node_type == "tuple"
+                    else (dict if self._node_type == "dict" else (self._custom_cls or tuple))
+                )
+            )
+        )
+        normalized_keys: tuple[AuxKey, ...] | None = (
+            tuple(k if isinstance(k, (str, int)) else str(k) for k in self._keys) if self._keys else None
+        )
+        return TreeDef(
+            node_type=node_cls,
+            children_defs=tuple(child.to_tree_def() for child in self._children),
+            keys=normalized_keys,
+            aux_data=self._node_type,
+        )
+
+    def matches_tree_def(self, other: PyTreeDef) -> bool:
+        """Compare structural PyTree equivalence via Tier-0 ``TREE_DEF_EQ``.
+
+        Args:
+            other: Another ``PyTreeDef`` instance.
+
+        Returns:
+            True if both project to equal Tier-0 ``TreeDef`` descriptors.
+        """
+        return TREE_DEF_EQ.eq(self.to_tree_def(), other.to_tree_def())
+
     def __eq__(self, other: PyTree | PyTreeDef) -> bool:
         """Compare two PyTreeDef structures for exact structural equivalence.
 
@@ -1112,6 +1192,7 @@ __all__ = [
     "DataclassInstanceProtocol",
     "Device",
     "DeviceProtocol",
+    "DeviceType",
     "DevicesMethodProtocol",
     "DictKey",
     "EllipsisType",
@@ -1131,6 +1212,7 @@ __all__ = [
     "ProxyTensor",
     "PyTree",
     "PyTreeDef",
+    "PyTreeNodeTypeclass",
     "Scalar",
     "Shape",
     "ShapeDim",
@@ -1142,11 +1224,18 @@ __all__ = [
     "SymInt",
     "SymNode",
     "TDimMatcher",
+    "TIER0_DEVICE_EQ",
+    "TREE_DEF_EQ",
     "TShapeMatcher",
     "TaylorScalarProtocol",
+    "TensorShape",
+    "TensorSpec",
+    "Tier0Device",
     "ToListProtocol",
+    "TreeDef",
     "VariableLeafProtocol",
     "ZeroArray",
     "is_array",
     "is_scalar",
+    "parse_device_spec",
 ]

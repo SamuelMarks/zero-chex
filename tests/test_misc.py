@@ -1703,16 +1703,24 @@ def test_scripts_verification_suite(tmp_path: pathlib.Path) -> None:
     reqs_runtime = (repo_root / "requirements.txt").read_text(encoding="utf-8")
     reqs_dev = (repo_root / "requirements-dev.txt").read_text(encoding="utf-8")
     reqs_test = (repo_root / "requirements-test.txt").read_text(encoding="utf-8")
+    types_wheel_url = (
+        "https://github.com/SamuelMarks/ml-switcheroo-types/releases/download/v0.0.2/"
+        "ml_switcheroo_types-0.0.2-py3-none-any.whl"
+    )
     zero_jax_wheel_url = (
         "https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.1/zero_jax-0.12.1-py3-none-any.whl"
     )
     ir_wheel_url = (
-        "https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.11/"
-        "ml_switcheroo_ir-0.0.11-py3-none-any.whl"
+        "https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.12/"
+        "ml_switcheroo_ir-0.0.12-py3-none-any.whl"
     )
     compiler_wheel_url = (
-        "https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.6/"
-        "ml_switcheroo_compiler-0.0.6-py3-none-any.whl"
+        "https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.7/"
+        "ml_switcheroo_compiler-0.0.7-py3-none-any.whl"
+    )
+    snapshots_wheel_url = (
+        "https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.11/"
+        "ml_ecosystem_snapshots-0.0.11-py3-none-any.whl"
     )
     assert "./setup_dev_env.sh --exec" in pre_commit_cfg
     assert "--verify-runtime-closure" in pre_commit_cfg
@@ -1722,13 +1730,20 @@ def test_scripts_verification_suite(tmp_path: pathlib.Path) -> None:
     assert "tags: [ 'v*' ]" in ci_cfg
     assert "softprops/action-gh-release@v3" in ci_cfg
     assert "zero-chex/dist/*-py3-none-any.whl" in ci_cfg
+    assert types_wheel_url in ci_cfg
     assert zero_jax_wheel_url in ci_cfg
     assert ir_wheel_url in ci_cfg
     assert compiler_wheel_url in ci_cfg
+    assert snapshots_wheel_url in ci_cfg
     assert "Checkout zero-jax" not in ci_cfg
+    assert types_wheel_url in setup_dev_cfg
     assert zero_jax_wheel_url in setup_dev_cfg
     assert ir_wheel_url in setup_dev_cfg
     assert compiler_wheel_url in setup_dev_cfg
+    assert snapshots_wheel_url in setup_dev_cfg
+    assert f"ml-switcheroo-types @ {types_wheel_url}" in reqs_runtime
+    assert f"ml-switcheroo-types @ {types_wheel_url}" in reqs_dev
+    assert f"ml-switcheroo-types @ {types_wheel_url}" in reqs_test
     assert f"zero-jax @ {zero_jax_wheel_url}" in reqs_runtime
     assert f"zero-jax @ {zero_jax_wheel_url}" in reqs_dev
     assert f"zero-jax @ {zero_jax_wheel_url}" in reqs_test
@@ -1736,6 +1751,8 @@ def test_scripts_verification_suite(tmp_path: pathlib.Path) -> None:
     assert f"ml-switcheroo-ir @ {ir_wheel_url}" in reqs_test
     assert f"ml-switcheroo-compiler @ {compiler_wheel_url}" in reqs_runtime
     assert f"ml-switcheroo-compiler @ {compiler_wheel_url}" in reqs_test
+    assert f"ml-ecosystem-snapshots @ {snapshots_wheel_url}" in reqs_test
+    assert f"ml-ecosystem-snapshots @ {snapshots_wheel_url}" in reqs_dev
     for manifest_text in (reqs_runtime, reqs_dev, reqs_test):
         assert "git+https://github.com/SamuelMarks/zero-" not in manifest_text
         for unused_zero_pkg in (
@@ -1759,8 +1776,52 @@ def test_scripts_verification_suite(tmp_path: pathlib.Path) -> None:
     assert "pip uninstall -y zero-orbax zero-optax zero-grain zero-flax ml-switcheroo" in setup_dev_cfg
 
     # 2. check_api_parity
+    import unittest.mock
+
+    from ml_ecosystem_snapshots.errors import SnapshotNotFoundFault
+    from ml_switcheroo_types import Err as Tier0Err
+
+    with unittest.mock.patch.object(
+        check_api_parity,
+        "resolve_snapshot_path",
+        return_value=Tier0Err(SnapshotNotFoundFault(target="chex")),
+    ):
+        assert "chex_v0.1.92.json" in check_api_parity.resolve_default_chex_snapshot()
     assert check_api_parity.load_cached_proven_chex_names(str(tmp_path / "missing_chex_snap.json")) == set()
-    assert len(check_api_parity.load_cached_proven_chex_names(check_api_parity.DEFAULT_CACHED_CHEX_SNAPSHOT)) >= 86
+    assert len(check_api_parity.load_cached_proven_chex_names(check_api_parity.DEFAULT_CACHED_CHEX_SNAPSHOT)) >= 91
+    assert len(check_api_parity.load_chex_catalog_names()) >= 5
+    alias_snap = tmp_path / "alias_chex.json"
+    alias_snap.write_text(
+        '{"framework": "chex", "version": "0.1.92", "categories": {"array": ['
+        '{"name": "Array", "api_path": "chex.Array", "kind": "class", "aliases": ["chex.ArrayAlias", "bare_alias"]},'
+        '{"name": "NoDot", "api_path": "NoDot", "kind": "class", "aliases": []}'
+        "]}}",
+        encoding="utf-8",
+    )
+    assert check_api_parity.load_cached_proven_chex_names(str(alias_snap)) == {"Array", "ArrayAlias"}
+    proven_alias = check_api_parity.load_proven_chex_snapshot(str(alias_snap))
+    assert proven_alias is not None
+    with unittest.mock.patch.object(
+        check_api_parity,
+        "load_proven_chex_snapshot",
+        return_value=proven_alias,
+    ):
+        with pytest.raises(AssertionError):
+            check_api_parity.check_api_parity()
+    # Exercise NoDot branch inside check_api_parity loop when symbols check passes
+    full_proven = check_api_parity.load_proven_chex_snapshot(check_api_parity.DEFAULT_CACHED_CHEX_SNAPSHOT)
+    assert full_proven is not None
+    from ml_switcheroo_types.ghost import GhostRef
+
+    extra_nodot = GhostRef(name="NoDot", api_path="NoDot", kind="class")
+    patched_cats = tuple((cat_name, (*refs, extra_nodot)) for cat_name, refs in full_proven.hydrated_categories)
+    patched_proven = full_proven.model_copy(update={"hydrated_categories": patched_cats})
+    with unittest.mock.patch.object(
+        check_api_parity,
+        "load_proven_chex_snapshot",
+        return_value=patched_proven,
+    ):
+        check_api_parity.check_api_parity()
     assert check_api_parity.extract_snapshot_param_names("()") == []
     assert check_api_parity.extract_snapshot_param_names("(a: Tuple[int, int], b=1) -> None") == ["a", "b"]
     assert check_api_parity.extract_snapshot_param_names("(x, /, *, y=2)") == ["x", "y"]

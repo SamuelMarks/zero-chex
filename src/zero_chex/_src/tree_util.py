@@ -7,7 +7,8 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Protocol, TypeAlias, TypeGuard, TypeVar
 
 import zero_jax.tree_util as jax_tree_util
-from ml_switcheroo_ir import LogicalNode, SymInt, SymNode, TensorSpec
+from ml_switcheroo_ir import LogicalNode
+from ml_switcheroo_types import AuxData, PyTreeNodeTypeclass, SymInt, SymNode, TensorSpec
 from typing_extensions import TypeIs
 
 from zero_chex._algebra.witnesses import pytree_leaves_all
@@ -61,6 +62,21 @@ class TreeMapCallable(Protocol):
 
 TCls = TypeVar("TCls")
 _CUSTOM_PYTREE_NODES: dict[CustomDataclassType, tuple[FlattenFn, UnflattenFn]] = {}
+_CUSTOM_PYTREE_WITNESSES: dict[CustomDataclassType, PyTreeNodeTypeclass[CustomDataclassInstance, PyTree]] = {}
+
+
+def get_registered_pytree_witness(
+    cls: CustomDataclassType,
+) -> PyTreeNodeTypeclass[CustomDataclassInstance, PyTree] | None:
+    """Return the Tier-0 ``PyTreeNodeTypeclass`` witness registered for ``cls``, if present.
+
+    Args:
+        cls: Custom dataclass type to look up.
+
+    Returns:
+        Registered ``PyTreeNodeTypeclass`` witness or ``None``.
+    """
+    return _CUSTOM_PYTREE_WITNESSES.get(cls)
 
 
 def _is_registered_custom_node_cls(cls: type) -> bool:
@@ -92,6 +108,40 @@ def register_custom_pytree_node(
         unflatten_fn: Callable reconstructing an instance from field names and child values.
     """
     _CUSTOM_PYTREE_NODES[cls] = (flatten_fn, unflatten_fn)
+
+    def _witness_flatten(instance: CustomDataclassInstance) -> tuple[Sequence[PyTree], AuxData]:
+        """Adapt ``flatten_fn`` into Tier-0 ``PyTreeNodeTypeclass.flatten_fn`` signature.
+
+        Args:
+            instance: Custom dataclass instance to flatten.
+
+        Returns:
+            Tuple of child PyTrees and static field-name tuple ``AuxData``.
+        """
+        children, field_names = flatten_fn(instance)
+        return children, field_names
+
+    def _witness_unflatten(aux: AuxData, children: Sequence[PyTree]) -> CustomDataclassInstance:
+        """Adapt ``unflatten_fn`` into Tier-0 ``PyTreeNodeTypeclass.unflatten_fn`` signature.
+
+        Args:
+            aux: Field-name tuple ``AuxData``.
+            children: Sequence of reconstructed child PyTrees.
+
+        Returns:
+            Reconstructed custom dataclass instance.
+        """
+        field_tuple = tuple(str(k) for k in aux) if isinstance(aux, tuple) else ()
+        rebuilt = unflatten_fn(field_tuple, children)
+        if isinstance(rebuilt, (MappableDataclassProtocol, DataclassInstanceProtocol)):
+            return rebuilt
+        raise TypeError(f"Unflatten for {cls} did not return a CustomDataclassInstance")
+
+    _CUSTOM_PYTREE_WITNESSES[cls] = PyTreeNodeTypeclass(
+        node_type=cls,
+        flatten_fn=_witness_flatten,
+        unflatten_fn=_witness_unflatten,
+    )
     jax_tree_util.register_dataclass(cls)
 
 

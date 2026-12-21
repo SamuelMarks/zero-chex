@@ -43,6 +43,7 @@ coverage.xml
 .pytest_cache/
 cover/
 coverage.json
+chex_api_snapshot.json
 
 *.mo
 *.pot

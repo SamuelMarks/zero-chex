@@ -1708,7 +1708,7 @@ def test_scripts_verification_suite(tmp_path: pathlib.Path) -> None:
         "ml_switcheroo_types-0.0.2-py3-none-any.whl"
     )
     zero_jax_wheel_url = (
-        "https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.1/zero_jax-0.12.1-py3-none-any.whl"
+        "https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.2/zero_jax-0.12.2-py3-none-any.whl"
     )
     ir_wheel_url = (
         "https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.12/"
@@ -1776,10 +1776,19 @@ def test_scripts_verification_suite(tmp_path: pathlib.Path) -> None:
     assert "pip uninstall -y zero-orbax zero-optax zero-grain zero-flax ml-switcheroo" in setup_dev_cfg
 
     # 2. check_api_parity
+    import inspect
     import unittest.mock
 
     from ml_ecosystem_snapshots.errors import SnapshotNotFoundFault
     from ml_switcheroo_types import Err as Tier0Err
+
+    import zero_chex as zc
+
+    zc_members = dict(inspect.getmembers(zc))
+    for alias_name in ("ArrayDeviceTree", "ArrayNumpyTree", "ArrayTree"):
+        union_tree_alias = zc_members[alias_name]
+        assert callable(union_tree_alias)
+        assert not inspect.isfunction(union_tree_alias)
 
     with unittest.mock.patch.object(
         check_api_parity,

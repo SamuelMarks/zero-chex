@@ -304,7 +304,7 @@ def check_api_parity(snapshot_path: str = DEFAULT_CACHED_CHEX_SNAPSHOT) -> tuple
                 continue
             name = ref.api_path.split(".", 1)[1]
             obj = zero_chex_members[name]
-            if ref.kind == "function" and callable(obj):
+            if ref.kind == "function" and inspect.isfunction(obj):
                 assert inspect.getdoc(obj), f"Function {name} is missing a docstring"
 
     init_src_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src", "zero_chex", "__init__.py"))
